@@ -137,9 +137,8 @@ Question: can the watch record a clip, send it, and play a reply?
 ## Voice loop (step 2)
 
 `POST /talk` now answers: clip → ffmpeg (16 kHz mono WAV, cut at 30 s) →
-whisper.cpp (`base.en`) → Claude (`claude -p --model haiku`, no tools, last 6
-exchanges kept in memory so follow-ups work; lost on restart; refusals and
-errors are not kept) → Piper (`en_US-lessac-medium`) → WAV reply. Each stage is
+whisper.cpp (`base.en`) → Claude (haiku, through one long-lived Claude Code CLI
+process; can read Linear, see step 3) → Piper (`en_US-lessac-medium`) → WAV reply. Each stage is
 one subprocess in `src/speech.rs` / `src/claude.rs`; Claude has 30 s. Silence,
 no words or only whisper's silence fillers ("you", "thank you") → "Sorry, I
 didn't catch that." without calling Claude. `X-Answer` is cut at 500
@@ -182,3 +181,32 @@ The last 50 clips are kept in `$WATCHMAN_DATA` (owner-only, 0600); older ones ar
 
 whisper-cli peak memory: ~281 MB (base.en); Piper ~190 MB.
 
+
+## Linear, read-only (step 3)
+
+Spoken questions can look things up in Linear ("what's the status of BEE-279?",
+"what's assigned to me?"). Nothing can be changed.
+
+- **One long-lived Claude process** (`src/claude.rs`), started on the first
+  question instead of one `claude -p` per question, so CLI and MCP start-up are
+  paid once: `claude -p --model haiku --input-format stream-json
+  --output-format stream-json --verbose`. Each question is one JSON user
+  message on its stdin; the answer is the `result` event on its stdout.
+  Questions take turns (one at a time); each has 30 s.
+- **Memory** is the session's own, so follow-ups work. After 6 answers, a
+  refusal, an error, a timeout or a dropped request, the process is killed and
+  a fresh one (empty memory) takes over; a process that died is replaced on the
+  next question. Lost on server restart.
+- **Tools:** no built-in tools (`--tools ''`), user/project settings ignored
+  (`--setting-sources ''`), and exactly one MCP server, the owner's `wrappers`
+  (`python3 ~/.homefiles/mcp/server.py`), passed inline with `--mcp-config` and
+  `--strict-mcp-config`. Only `mcp__wrappers__linear_gql_read` is allowed; every
+  other wrappers tool (GitHub, Slack, Jira, Notion, Discord, Gmail, gcloud and
+  `linear_gql_write`) is in `--disallowedTools`, and `--permission-mode dontAsk
+  --permission-prompts none` denies anything else without asking.
+- **Accounts:** the system prompt picks `alvearics` for BEE- issues and
+  `armada` for ARM- issues (or by team name); when it can't tell ("assigned to
+  me"), it queries both.
+- Live check (real CLI and Linear): `cargo test live_linear -- --ignored --nocapture`.
+
+**Latency on the server with the long-lived process:** _TBD (owner to measure)_
