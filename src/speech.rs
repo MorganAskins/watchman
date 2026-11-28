@@ -12,7 +12,7 @@ fn models() -> PathBuf {
 }
 
 // Runs cmd (feeding stdin if given) and returns stdout, or an error naming the tool and its stderr.
-async fn run(mut cmd: Command, stdin: Option<&str>) -> Result<String, String> {
+pub(crate) async fn run(mut cmd: Command, stdin: Option<&str>) -> Result<String, String> {
     let name = cmd.as_std().get_program().to_string_lossy().into_owned();
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -39,7 +39,7 @@ pub async fn to_wav(clip: &Path, wav: &Path) -> Result<(), String> {
     run(cmd, None).await.map(drop)
 }
 
-/// whisper.cpp: WAV → transcript ("" when nothing was said).
+/// whisper.cpp: WAV → transcript ("" when nothing was said, or only whisper's silence fillers).
 pub async fn transcribe(wav: &Path) -> Result<String, String> {
     let m = models();
     let mut cmd = Command::new(m.join("whisper.cpp/build/bin/whisper-cli"));
@@ -56,7 +56,7 @@ pub async fn synthesize(text: &str, wav: &Path) -> Result<(), String> {
     run(cmd, Some(&format!("{}\n", text.replace(['\r', '\n'], " ")))).await.map(drop)
 }
 
-// Joins whisper's lines and drops non-speech markers like "[BLANK_AUDIO]" or "(wind blowing)".
+// Joins whisper's lines, drops non-speech markers like "[BLANK_AUDIO]" or "(wind blowing)" and silence fillers.
 fn clean_transcript(raw: &str) -> String {
     let mut depth = 0u32;
     let kept: String = raw
@@ -67,7 +67,10 @@ fn clean_transcript(raw: &str) -> String {
             _ => depth == 0,
         })
         .collect();
-    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+    let text = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    // What whisper hears in silence or a breath; nobody asks a watch just this.
+    if ["", "you", "thank you", "thanks for watching", "bye"].contains(&bare.as_str()) { String::new() } else { text }
 }
 
 #[cfg(test)]
@@ -79,6 +82,10 @@ mod tests {
         assert_eq!(clean_transcript(" Hello there.\n How are you?\n"), "Hello there. How are you?");
         assert_eq!(clean_transcript(" [BLANK_AUDIO]\n"), "");
         assert_eq!(clean_transcript("(wind blowing) What time is it? [music]"), "What time is it?");
+        assert_eq!(clean_transcript(" you\n"), "");
+        assert_eq!(clean_transcript(" Thank you.\n"), "");
+        assert_eq!(clean_transcript(" ...\n"), "");
+        assert_eq!(clean_transcript(" You there?\n"), "You there?");
     }
 
     #[tokio::test]

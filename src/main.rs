@@ -12,20 +12,21 @@ use axum::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 
 // 30 s of the watch's 32 kbps AAC is ~120 KB; anything far bigger is not a watch clip.
 const TALK_LIMIT: usize = 512 * 1024;
 const KEEP_CLIPS: usize = 50;
 
+const ANSWER_HEADER_CHARS: usize = 500;
+
 #[derive(Clone)]
 struct AppState {
-    http: reqwest::Client,
     convo: Arc<claude::Conversation>,
 }
 
 fn app() -> Router {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("http client");
-    let state = AppState { http, convo: Default::default() };
+    let state = AppState { convo: Default::default() };
     Router::new()
         .route("/ping", get(|| async { "pong" }))
         // Over-limit bodies get 413 from the Bytes extractor.
@@ -49,9 +50,11 @@ async fn talk(State(s): State<AppState>, body: Bytes) -> Response {
     let dir = data_dir();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let clip = dir.join(format!("clip-{nanos}"));
+    // Voice clips are private: owner-only directory and files.
     let saved = async {
-        tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(&clip, &body).await
+        tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).await?;
+        let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&clip).await?;
+        f.write_all(&body).await
     }
     .await;
     if let Err(e) = saved {
@@ -86,9 +89,10 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response
         let answer = if question.is_empty() {
             "Sorry, I didn't catch that.".to_string()
         } else {
-            timed(&mut times, "llm", claude::ask(&s.http, &s.convo, &question)).await.map_err(|e| ("llm", e))?
+            timed(&mut times, "llm", claude::ask(&s.convo, &question)).await.map_err(|e| ("llm", e))?
         };
-        headers.push((HeaderName::from_static("x-answer"), pct(&answer)));
+        // Headers have size limits; the full answer is in the audio.
+        headers.push((HeaderName::from_static("x-answer"), pct(&cap(&answer, ANSWER_HEADER_CHARS))));
         timed(&mut times, "tts", speech::synthesize(&answer, reply)).await.map_err(|e| ("tts", e))?;
         println!("talk: heard {question:?}, answering {answer:?}");
         tokio::fs::read(reply).await.map_err(|e| ("tts", e.to_string()))
@@ -121,6 +125,14 @@ async fn timed<T>(times: &mut Vec<(&'static str, Duration)>, stage: &'static str
     let out = f.await;
     times.push((stage, t.elapsed()));
     out
+}
+
+// The first `max` characters, with "…" when cut.
+fn cap(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.into(),
+    }
 }
 
 // Percent-encodes everything but RFC 3986 unreserved characters (UTF-8 safe, decodable with URLDecoder).
@@ -197,6 +209,12 @@ mod tests {
     fn pct_encodes_all_but_unreserved() {
         assert_eq!(pct("It's 5°C, ok?"), "It%27s%205%C2%B0C%2C%20ok%3F");
         assert_eq!(pct("a-b_c.d~e"), "a-b_c.d~e");
+    }
+
+    #[test]
+    fn cap_cuts_on_char_boundary() {
+        assert_eq!(cap("héllo", 5), "héllo");
+        assert_eq!(cap("héllo", 2), "hé…");
     }
 
     #[test]

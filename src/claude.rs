@@ -1,16 +1,18 @@
-// Claude via the Messages API over plain HTTP (there is no official Rust SDK).
-use serde_json::{Value, json};
+// Claude via the Claude Code CLI (`claude -p`), signed in as the owner: no API key on the server.
+use serde_json::Value;
 use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::process::Command;
 use tokio::sync::Mutex;
 
-const MODEL: &str = "claude-opus-5-5";
+const MODEL: &str = "haiku"; // fastest alias; ~1.9 s per call on the server vs ~3.3 s for sonnet
 const SYSTEM: &str = "You are a voice assistant on a smartwatch; answer in one or two short spoken sentences.";
 const KEEP_TURNS: usize = 6;
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The last few (question, answer) pairs, so follow-ups work. In memory: lost on restart.
-// Only text is kept, no thinking blocks: dropping old turns from the front would invalidate
-// replayed thinking blocks (the API binds them to the exact earlier history).
-// The lock is held for the whole Claude call, so overlapping requests take turns and each sees the other.
+// The lock is held only to read or append, never across the CLI call, so overlapping requests
+// run in parallel; each sees the turns finished before it started.
 #[derive(Default)]
 pub struct Conversation(Mutex<Turns>);
 
@@ -18,14 +20,16 @@ pub struct Conversation(Mutex<Turns>);
 struct Turns(VecDeque<(String, String)>);
 
 impl Turns {
-    fn messages(&self, question: &str) -> Vec<Value> {
-        let mut msgs: Vec<Value> = self
-            .0
-            .iter()
-            .flat_map(|(q, a)| [json!({"role": "user", "content": q}), json!({"role": "assistant", "content": a})])
-            .collect();
-        msgs.push(json!({"role": "user", "content": question}));
-        msgs
+    // History and question as one prompt (each CLI call is a fresh session).
+    fn prompt(&self, question: &str) -> String {
+        if self.0.is_empty() {
+            return question.into();
+        }
+        let mut p = String::from("Conversation so far:\n");
+        for (q, a) in &self.0 {
+            p += &format!("User: {q}\nAssistant: {a}\n");
+        }
+        p + &format!("\nUser: {question}")
     }
 
     fn remember(&mut self, question: &str, answer: &str) {
@@ -36,87 +40,70 @@ impl Turns {
     }
 }
 
-/// Asks Claude and returns the spoken answer. The key comes from ANTHROPIC_API_KEY and is never logged.
-pub async fn ask(http: &reqwest::Client, convo: &Conversation, question: &str) -> Result<String, String> {
-    let key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .ok_or("ANTHROPIC_API_KEY is not set on the server")?;
-    let mut turns = convo.0.lock().await;
-    let body = json!({
-        "model": MODEL,
-        "max_tokens": 16000,
-        "system": SYSTEM,
-        "output_config": {"effort": "low"}, // short spoken answers; low keeps latency down
-        "fallbacks": "default",              // a safety decline is retried on Anthropic's recommended model
-        "messages": turns.messages(question),
-    });
-    let res = http
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", key)
-        .header("anthropic-version", "2026-10-21")
-        .header("anthropic-beta", "server-side-fallback-2026-07-01")
-        .json(&body)
-        .send()
+/// Asks Claude and returns the spoken answer. Only real answers are remembered, not refusals or errors.
+pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String> {
+    let prompt = convo.0.lock().await.prompt(question);
+    let mut cmd = Command::new("claude");
+    cmd.args(["-p", "--model", MODEL, "--output-format", "json", "--system-prompt", SYSTEM])
+        // Answer only: no tools, no user/project settings or hooks, no MCP servers, nothing saved.
+        .args(["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
+        .arg("--no-session-persistence")
+        .current_dir(std::env::temp_dir()); // keep the repo's CLAUDE.md out of the prompt
+    // Prompt on stdin, so a transcript starting with "-" can't be read as a flag.
+    let out = tokio::time::timeout(TIMEOUT, crate::speech::run(cmd, Some(&prompt)))
         .await
-        .map_err(|e| format!("claude: {}", e.without_url()))?;
-    let status = res.status();
-    let reply: Value = res.json().await.map_err(|e| format!("claude {status}: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("claude {status}: {}", reply["error"]["message"].as_str().unwrap_or("?")));
+        .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))??;
+    let reply: Value = serde_json::from_str(&out).map_err(|e| format!("claude: bad output: {e}"))?;
+    let (answer, keep) = answer_text(&reply)?;
+    if keep {
+        convo.0.lock().await.remember(question, &answer);
     }
-    let answer = answer_text(&reply)?;
-    turns.remember(question, &answer);
     Ok(answer)
 }
 
-// The text blocks of a reply (thinking blocks are skipped), or a spoken apology on a refusal.
-fn answer_text(reply: &Value) -> Result<String, String> {
+// The answer, and whether it belongs in memory (a refusal becomes a spoken apology that is not kept).
+fn answer_text(reply: &Value) -> Result<(String, bool), String> {
+    if reply["is_error"] == true {
+        return Err(format!("claude: {}", reply["result"].as_str().unwrap_or("error")));
+    }
     match reply["stop_reason"].as_str() {
-        Some("refusal") => return Ok("Sorry, I can't help with that.".into()),
+        Some("refusal") => return Ok(("Sorry, I can't help with that.".into(), false)),
         Some("max_tokens") => return Err("claude: answer cut off at max_tokens".into()),
         _ => {}
     }
-    let text = reply["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|b| b["type"] == "text")
-        .filter_map(|b| b["text"].as_str())
-        .collect::<String>();
-    let text = text.trim();
+    let text = reply["result"].as_str().unwrap_or("").trim();
     if text.is_empty() {
         return Err(format!("claude: no text (stop_reason {})", reply["stop_reason"]));
     }
-    Ok(text.into())
+    Ok((text.into(), true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn conversation_keeps_last_turns_in_order() {
         let mut c = Turns::default();
+        assert_eq!(c.prompt("hi"), "hi");
         for i in 0..KEEP_TURNS + 2 {
             c.remember(&format!("q{i}"), &format!("a{i}"));
         }
-        let msgs = c.messages("now");
-        assert_eq!(msgs.len(), 2 * KEEP_TURNS + 1);
-        assert_eq!(msgs[0], json!({"role": "user", "content": "q2"}));
-        assert_eq!(msgs[1], json!({"role": "assistant", "content": "a2"}));
-        assert_eq!(msgs[2 * KEEP_TURNS], json!({"role": "user", "content": "now"}));
+        let p = c.prompt("now");
+        assert!(p.starts_with("Conversation so far:\nUser: q2\nAssistant: a2\n"), "{p}");
+        assert!(!p.contains("q1\n"));
+        assert!(p.ends_with("Assistant: a7\n\nUser: now"), "{p}");
     }
 
     #[test]
-    fn answer_text_joins_text_blocks_only() {
-        let reply = json!({"stop_reason": "end_turn", "content": [
-            {"type": "thinking", "thinking": "", "signature": "x"},
-            {"type": "text", "text": "It is "}, {"type": "text", "text": "noon. "}]});
-        assert_eq!(answer_text(&reply).unwrap(), "It is noon.");
-        assert_eq!(answer_text(&json!({"stop_reason": "refusal", "content": []})).unwrap(), "Sorry, I can't help with that.");
-        assert!(answer_text(&json!({"stop_reason": "end_turn", "content": []})).is_err());
-        let cut = json!({"stop_reason": "max_tokens", "content": [{"type": "text", "text": "It is"}]});
-        assert!(answer_text(&cut).is_err());
+    fn answer_text_keeps_only_real_answers() {
+        let ok = json!({"is_error": false, "stop_reason": "end_turn", "result": " It is noon. "});
+        assert_eq!(answer_text(&ok).unwrap(), ("It is noon.".into(), true));
+        let refusal = json!({"is_error": false, "stop_reason": "refusal", "result": ""});
+        assert_eq!(answer_text(&refusal).unwrap(), ("Sorry, I can't help with that.".into(), false));
+        assert!(answer_text(&json!({"is_error": true, "result": "Not logged in"})).is_err());
+        assert!(answer_text(&json!({"is_error": false, "stop_reason": "end_turn", "result": ""})).is_err());
+        assert!(answer_text(&json!({"is_error": false, "stop_reason": "max_tokens", "result": "It is"})).is_err());
     }
 }
