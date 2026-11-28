@@ -12,7 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,7 +36,7 @@ class MainActivity : ComponentActivity() {
 
 @androidx.compose.runtime.Composable
 fun PingScreen() {
-    var result by rememberSaveable { mutableStateOf(BuildConfig.SERVER_URL) }
+    var result by remember { mutableStateOf(BuildConfig.SERVER_URL) }
     val scope = rememberCoroutineScope()
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
