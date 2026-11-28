@@ -22,11 +22,16 @@
 - [ ] Receive an FCM push on the watch and play a clip from it
 
 ## 2. Server (Rust), voice loop
-- [ ] axum server: `POST /talk` takes audio, returns reply audio
-- [ ] Speech-to-text (choose: cloud vs whisper.cpp)
-- [ ] LLM call (Claude) with a short conversation memory
-- [ ] Text-to-speech (choose: cloud vs Piper)
-- [ ] Measure round-trip latency; aim for a reply within ~3 s
+- [x] axum server: `POST /talk` takes audio, returns reply audio
+- [x] Speech-to-text: whisper.cpp `base.en`, self-hosted (`scripts/setup-speech.sh`)
+- [x] LLM call (Claude) with a short conversation memory (last 6 exchanges, in memory)
+- [x] Text-to-speech: Piper `en_US-lessac-medium`, self-hosted
+- [x] Watch shows transcript and answer while the reply plays; recording capped at 30 s
+- [x] Server rejects uploads over 512 KiB, keeps only the last 50 clips
+- [x] Measure round-trip latency with Claude: ~3.3 s (`claude -p` haiku ~1.9 s, of which ~1.2 s CLI start-up)
+- [ ] Confirm on the watch: ask a question, hear the answer, ask a follow-up (owner)
+- [x] Whisper hears "you" in silence: fillers count as nothing heard (VAD `--vad` if more slip through)
+- [ ] Custom voice for Piper
 
 ## 3. Services as tools
 - [ ] First tool: armada (ask status, give a command)

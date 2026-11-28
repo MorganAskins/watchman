@@ -32,7 +32,8 @@ by voice.
 
 ## API (first cut)
 
-- `POST /talk`: audio clip from the watch → `{ "reply_audio": "/audio/{id}", "text": "..." }`
+- `POST /talk`: audio clip from the watch → reply audio (WAV); transcript and answer in the
+  `X-Transcript` / `X-Answer` headers (percent-encoded UTF-8), stage times in `Server-Timing`
 - `POST /prompt`: from a service: `{ service, message, choices?, callback, ttl }`
   → watchman speaks it on the watch; the answer goes to `callback`
 - `GET /audio/{id}`: a reply or prompt clip for the watch to play
@@ -43,9 +44,8 @@ network. Services and the watch also authenticate with bearer tokens.
 
 ## Privacy
 
-Audio and transcripts go to whichever speech-to-text, LLM and text-to-speech
-providers are used. Self-hosted speech (whisper.cpp, Piper) on the always-on
-server keeps the audio at home; only text reaches the LLM.
+Speech is self-hosted (whisper.cpp, Piper), so audio never leaves my machines;
+only the transcript text reaches the LLM (Claude, through the signed-in Claude Code CLI).
 
 ## Not in scope (yet)
 
@@ -109,7 +109,7 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    Confirmed: Wi-Fi on → `200 pong · wifi` (2026-11-28). Bluetooth-only not
    yet re-tested, see TODO.md.
 
-## Talk test (step 1)
+## Talk test (step 1, echo; replaced by step 2 below)
 
 Question: can the watch record a clip, send it, and play a reply?
 
@@ -132,3 +132,52 @@ Question: can the watch record a clip, send it, and play a reply?
 - **Open with a double press of Home:** on the watch, Settings → Advanced
   features → Customize keys → Double press → choose *Watchman*. Not yet
   checked whether this can be set over adb (watch was offline when tried).
+
+## Voice loop (step 2)
+
+`POST /talk` now answers: clip → ffmpeg (16 kHz mono WAV, cut at 30 s) →
+whisper.cpp (`base.en`) → Claude (`claude -p --model haiku`, no tools, last 6
+exchanges kept in memory so follow-ups work; lost on restart; refusals and
+errors are not kept) → Piper (`en_US-lessac-medium`) → WAV reply. Each stage is
+one subprocess in `src/speech.rs` / `src/claude.rs`; Claude has 30 s. Silence,
+no words or only whisper's silence fillers ("you", "thank you") → "Sorry, I
+didn't catch that." without calling Claude. `X-Answer` is cut at 500
+characters (the audio has all of it). A failed stage returns 500 (502 for
+Claude) with `<stage> failed: <reason>` as the body. Uploads over 512 KiB → 413.
+The last 50 clips are kept in `$WATCHMAN_DATA` (owner-only, 0600); older ones are deleted.
+
+1. **Install speech** (once per host; re-runnable, idempotent; needs curl,
+   cmake, a C++ compiler; ffmpeg must be on `PATH`):
+   ```sh
+   scripts/setup-speech.sh     # → models/ (gitignored), ~1 GB peak during the build
+   cargo test -- --ignored     # Piper → ffmpeg → whisper round trip
+   ```
+   The server looks for them in `$WATCHMAN_MODELS` (default `./models`, so start
+   it from the repo root).
+2. **Start the server** as in step 0, as a user whose `claude` CLI is signed in
+   (no API key): `setsid nohup ./target/release/watchman > /tmp/watchman.log 2>&1 < /dev/null &`.
+   If `claude` is missing or signed out, `/talk` still transcribes, then
+   returns `502 llm failed: …`.
+3. **Try it with curl:**
+   ```sh
+   curl -sS -D - -H 'Content-Type: audio/mp4' --data-binary @clip.m4a \
+     http://100.64.0.1:8080/talk -o reply.wav
+   ```
+4. **Watch:** hold, speak (recording stops by itself at 30 s), release. The
+   transcript and the answer show on screen while the reply plays; errors show
+   the server's reason.
+
+**Latency on the server** (i7-6700K, 4 cores, CPU only; 2 s spoken test clip, 2026-11-28). Over the ~3 s target by ~0.4 s, mostly CLI start-up:
+
+| stage | time |
+|-------|------|
+| convert (ffmpeg) | 50–80 ms |
+| speech-to-text (whisper.cpp base.en) | ~1.0 s (whisper pads every clip to a 30 s window, so this barely grows with clip length) |
+| Claude (`claude -p`, haiku) | ~1.9 s (1.84–2.06 s; first call after server start 2.0 s, so no real cold penalty). Of that ~0.7 s is the API, ~1.2 s CLI start-up; sonnet ~3.3 s |
+| text-to-speech (Piper, two-sentence answer) | ~0.55 s |
+| total, one-sentence answer | ~3.3–3.4 s |
+| total, two-sentence follow-up | ~3.9 s (Piper ~0.8 s) |
+| total, silence (Claude skipped) | ~1.4 s |
+
+whisper-cli peak memory: ~281 MB (base.en); Piper ~190 MB.
+
