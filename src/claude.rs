@@ -16,8 +16,6 @@ Useful queries:
 { issue(id: "BEE-279") { identifier title state { name } assignee { name } priorityLabel dueDate } }
 { viewer { assignedIssues(first: 10, filter: {state: {type: {in: ["started", "unstarted"]}}}) { nodes { identifier title state { name } } } } }
 query($q: String!) { searchIssues(term: $q, first: 5) { nodes { identifier title state { name } } } }"#;
-// The owner's `wrappers` MCP server (as `claude mcp get wrappers` shows), passed explicitly so user settings don't matter.
-const MCP_CONFIG: &str = r#"{"mcpServers":{"wrappers":{"type":"stdio","command":"python3","args":["/home/user/.homefiles/mcp/server.py"]}}}"#;
 const LINEAR_READ: &str = "mcp__wrappers__linear_gql_read";
 // server.py exposes <svc>_read/_write for each of these and has no option to expose fewer.
 const WRAPPER_SERVICES: [&str; 8] =
@@ -38,6 +36,12 @@ struct Session {
     turns: usize,
 }
 
+// The owner's `wrappers` MCP server (as `claude mcp get wrappers` shows), passed explicitly so user settings don't matter.
+fn mcp_config() -> String {
+    let server = format!("{}/.homefiles/mcp/server.py", std::env::var("HOME").unwrap_or_default());
+    json!({"mcpServers": {"wrappers": {"type": "stdio", "command": "python3", "args": [server]}}}).to_string()
+}
+
 fn args() -> Vec<String> {
     let deny: Vec<String> = WRAPPER_SERVICES
         .iter()
@@ -49,12 +53,12 @@ fn args() -> Vec<String> {
         .chain(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         // No built-in tools, no user/project settings or hooks, only our MCP server, nothing saved.
         .chain(["--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
-        .chain(["--strict-mcp-config", "--mcp-config", MCP_CONFIG, "--allowedTools", LINEAR_READ])
+        .chain(["--strict-mcp-config", "--allowedTools", LINEAR_READ])
         // Anything not allowed is denied, never prompted for (a new wrapper tool would be listed but denied).
-        .chain(["--permission-mode", "dontAsk", "--permission-prompts", "none", "--disallowedTools"])
+        .chain(["--permission-mode", "dontAsk", "--permission-prompts", "none"])
         .map(Into::into)
         .collect();
-    a.push(deny.join(","));
+    a.extend(["--mcp-config".into(), mcp_config(), "--disallowedTools".into(), deny.join(",")]);
     a
 }
 
@@ -78,8 +82,14 @@ fn spawn() -> Result<Session, String> {
     Ok(Session { child, stdin, stdout, turns: 0 })
 }
 
-/// Asks Claude and returns the spoken answer.
+/// Asks Claude and returns the spoken answer. The 30 s include waiting for an earlier turn to finish.
 pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String> {
+    tokio::time::timeout(TIMEOUT, ask_now(convo, question))
+        .await
+        .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))?
+}
+
+async fn ask_now(convo: &Conversation, question: &str) -> Result<String, String> {
     let mut slot = convo.0.lock().await;
     // Taken out for the turn: if the turn fails, times out or this request is dropped mid-turn, the
     // session is dropped with it (killing the process), so a stuck or half-read turn can't reach the next one.
@@ -88,14 +98,16 @@ pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String>
         Some((true, s)) => s,
         _ => spawn()?,
     };
-    let reply = tokio::time::timeout(TIMEOUT, turn(&mut session, question))
-        .await
-        .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))??;
+    let reply = turn(&mut session, question).await?;
     let (answer, keep) = answer_text(&reply)?;
     session.turns += 1;
     // A refusal is not kept: it would stay in the session, so start over. Respawning now warms the new
     // process (CLI and MCP start-up) while this answer is spoken.
-    *slot = if keep && session.turns < KEEP_TURNS { Some(session) } else { spawn().ok() };
+    *slot = if keep && session.turns < KEEP_TURNS {
+        Some(session)
+    } else {
+        spawn().inspect_err(|e| eprintln!("talk: respawning {e}")).ok() // retried on the next question
+    };
     Ok(answer)
 }
 
@@ -127,7 +139,7 @@ fn answer_text(reply: &Value) -> Result<(String, bool), String> {
         Some("max_tokens") => return Err("claude: answer cut off at max_tokens".into()),
         _ => {}
     }
-    // The model may still open with a speaker label.
+    // Kept from the old "User:/Assistant:" history prompt; harmless if the model never echoes the label.
     let text = reply["result"].as_str().unwrap_or("").trim();
     let text = text.strip_prefix("Assistant:").unwrap_or(text).trim();
     if text.is_empty() {
@@ -159,6 +171,7 @@ mod tests {
         assert!(a.contains(&"--strict-mcp-config".into()));
         let mcp: Value = serde_json::from_str(after("--mcp-config")).unwrap();
         assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1);
+        assert!(mcp["mcpServers"]["wrappers"]["args"][0].as_str().unwrap().ends_with("/.homefiles/mcp/server.py"));
         let deny: Vec<&str> = after("--disallowedTools").split(',').collect();
         assert_eq!(deny.len(), 15);
         assert!(deny.contains(&"mcp__wrappers__linear_gql_write") && !deny.contains(&LINEAR_READ));

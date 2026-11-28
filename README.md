@@ -139,7 +139,7 @@ Question: can the watch record a clip, send it, and play a reply?
 `POST /talk` now answers: clip → ffmpeg (16 kHz mono WAV, cut at 30 s) →
 whisper.cpp (`base.en`) → Claude (haiku, through one long-lived Claude Code CLI
 process; can read Linear, see step 3) → Piper (`en_US-lessac-medium`) → WAV reply. Each stage is
-one subprocess in `src/speech.rs` / `src/claude.rs`; Claude has 30 s. Silence,
+one subprocess in `src/speech.rs` (Claude is one long-lived process in `src/claude.rs`, shared by all requests); Claude has 30 s, including waiting for another question's turn. Silence,
 no words or only whisper's silence fillers ("you", "thank you") → "Sorry, I
 didn't catch that." without calling Claude. `X-Answer` is cut at 500
 characters (the audio has all of it). A failed stage returns 500 (502 for
@@ -192,7 +192,7 @@ Spoken questions can look things up in Linear ("what's the status of BEE-279?",
   paid once: `claude -p --model haiku --input-format stream-json
   --output-format stream-json --verbose`. Each question is one JSON user
   message on its stdin; the answer is the `result` event on its stdout.
-  Questions take turns (one at a time); each has 30 s.
+  Questions take turns (one at a time); each has 30 s, waiting included.
 - **Memory** is the session's own, so follow-ups work. After 6 answers, a
   refusal, an error, a timeout or a dropped request, the process is killed and
   a fresh one (empty memory) takes over; a process that died is replaced on the
