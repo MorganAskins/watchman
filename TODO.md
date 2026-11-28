@@ -1,10 +1,10 @@
 # TODO
 
 ## 0. Ping: can the watch reach the server at all?
-- [ ] Server: `GET /ping` → `pong` on the tailnet name (Rust stub, or `python -m http.server` for a first look)
-- [ ] Set up Android tooling on this machine (Android Studio or SDK + adb)
+- [x] Server: `GET /ping` → `pong` on the tailnet name (Rust stub, or `python -m http.server` for a first look)
+- [x] Set up Android tooling on this machine (Android Studio or SDK + adb)
 - [ ] Watch: Developer options → Wireless debugging; connect with `adb`
-- [ ] Watch app: one button → GET /ping → show the result or the error
+- [x] Watch app: one button → GET /ping → show the result or the error
 - [ ] Try it on Bluetooth (via phone) and on Wi-Fi only; note which works
 
 ## 1. Spike: a watch app that talks
