@@ -85,7 +85,7 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    adb connect <watch-ip>:<port>
    adb install -r watch/app/build/outputs/apk/debug/app-debug.apk
    ```
-5. **Test** — open *Ping* on the watch, tap the button. The top line is a
+5. **Test** — open *Watchman* (formerly *Ping*) on the watch, tap *Ping*. The top line is a
    short status plus the route used (`200 pong · wifi`, `200 pong · bluetooth`,
    `timeout · …`, `no Bluetooth link · bluetooth`, or an error class); the URL
    and full error scroll below it.
@@ -108,3 +108,27 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
      about 10 s.
    Confirmed: Wi-Fi on → `200 pong · wifi` (2026-11-28). Bluetooth-only not
    yet re-tested, see TODO.md.
+
+## Talk test (step 1)
+
+Question: can the watch record a clip, send it, and play a reply?
+
+- **Server:** `POST /talk`, body = the raw clip, `Content-Type` as recorded
+  (the app sends `audio/mp4`, AAC mono 16 kHz 32 kbps). The clip is saved to
+  `$WATCHMAN_DATA` (default `$TMPDIR/watchman`, i.e. `/tmp/watchman`) as `clip-<nanos>`, logged with its
+  size, and echoed back with the same `Content-Type`. Empty body → 400, over
+  2 MiB → 413. Try it:
+  ```sh
+  curl -sS -H 'Content-Type: audio/mp4' --data-binary @clip.m4a \
+    http://100.64.0.1:8080/talk -o reply.m4a
+  ```
+- **App:** build and install as in step 0, open *Watchman*. Hold the circle to
+  record (first press asks for the microphone), release to send. The reply
+  plays back. Same routes as ping (Wi-Fi → `homeUrl`, else Bluetooth →
+  `serverUrl`). Status line: `recording`, `sending`, `playing`, `done · wifi`,
+  or the error and route (`timeout · bluetooth`, `413 · wifi`, `too short`,
+  `mic error`). Each status is logged under tag `watchman`:
+  `adb logcat -s watchman`.
+- **Open with a double press of Home:** on the watch, Settings → Advanced
+  features → Customize keys → Double press → choose *Watchman*. Not yet
+  checked whether this can be set over adb (watch was offline when tried).
