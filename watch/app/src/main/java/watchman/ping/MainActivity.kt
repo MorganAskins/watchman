@@ -31,6 +31,7 @@ import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.Text
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -53,11 +54,12 @@ class MainActivity : ComponentActivity() {
 class PingViewModel : ViewModel() {
     var result by mutableStateOf("" to "$PING_URL\n$HOME_PING_URL") // status to detail
         private set
+    private var job: Job? = null
 
     fun start(context: Context) {
-        if (result.first == "…") return
+        if (job?.isActive == true) return
         result = "…" to ""
-        viewModelScope.launch { result = withContext(Dispatchers.IO) { ping(context) } }
+        job = viewModelScope.launch { result = withContext(Dispatchers.IO) { ping(context) } }
     }
 }
 
