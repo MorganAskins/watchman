@@ -37,6 +37,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,6 +67,8 @@ fun PingScreen() {
     }
 }
 
+private val PING_URL = BuildConfig.SERVER_URL + "/ping"
+
 private class NoBluetoothLink : Exception("no Bluetooth network within 10s; is the phone connected?")
 
 // Force the phone's Bluetooth proxy: the Wi-Fi default route can't reach the tailnet host.
@@ -88,13 +91,12 @@ fun ping(context: Context): Pair<String, String> = try {
     try {
         // 15s > the 10s request timeout: a safety net if onUnavailable never fires.
         val network = found.get(15, TimeUnit.SECONDS) ?: throw NoBluetoothLink()
-        val url = URL(BuildConfig.SERVER_URL + "/ping")
-        val conn = network.openConnection(url) as HttpURLConnection
+        val conn = network.openConnection(URL(PING_URL)) as HttpURLConnection
         conn.connectTimeout = 10_000
         conn.readTimeout = 10_000
         try {
             val stream = if (conn.responseCode < 400) conn.inputStream else conn.errorStream
-            "${conn.responseCode} ${stream?.bufferedReader()?.readText().orEmpty().trim()}" to url.toString()
+            "${conn.responseCode} ${stream?.bufferedReader()?.readText().orEmpty().trim()}" to PING_URL
         } finally {
             conn.disconnect()
         }
@@ -103,8 +105,8 @@ fun ping(context: Context): Pair<String, String> = try {
     }
 } catch (e: Exception) {
     when (e) {
-        is NoBluetoothLink -> "no Bluetooth link"
+        is NoBluetoothLink, is TimeoutException -> "no Bluetooth link"
         is SocketTimeoutException -> "timeout"
         else -> e.javaClass.simpleName
-    } to e.toString() + (e.cause?.let { "\ncause: $it" } ?: "")
+    } to "$PING_URL\n$e" + (e.cause?.let { "\ncause: $it" } ?: "")
 }
