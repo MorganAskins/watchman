@@ -106,4 +106,5 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
      (`serverUrl`, default `http://100.64.0.1:8080`) through the phone's
      companion proxy. With no Bluetooth link it shows `no Bluetooth link` after
      about 10 s.
-   Not yet confirmed on the watch, see TODO.md.
+   Confirmed: Wi-Fi on → `200 pong · wifi` (2026-11-28). Bluetooth-only not
+   yet re-tested, see TODO.md.

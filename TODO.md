@@ -11,7 +11,8 @@
 - [x] App pins the request to the Bluetooth network (not enough with Wi-Fi on, see next)
 - [x] Found: with Wi-Fi on, the Bluetooth route connects but never returns data (read timeout)
 - [x] App routes by active network: Wi-Fi → home-LAN URL over Wi-Fi; otherwise tailnet URL over Bluetooth
-- [ ] Confirm on the watch: Wi-Fi on shows `200 pong · wifi`; Wi-Fi off shows `200 pong · bluetooth`
+- [x] Confirmed on the watch 2026-11-28: Wi-Fi on shows `200 pong · wifi`
+- [ ] Confirm on the watch: Wi-Fi off shows `200 pong · bluetooth` (owner turns Wi-Fi off)
 
 ## 1. Spike: a watch app that talks
 - [ ] Record a clip on button press, play it back
