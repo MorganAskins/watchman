@@ -8,8 +8,10 @@
 - [x] Try it on Bluetooth (via phone) and on Wi-Fi only; note which works
   - Bluetooth via phone (watch Wi-Fi off): `200: pong`
   - Watch Wi-Fi on: times out (Wi-Fi is the default network; no Tailscale on the watch)
-- [x] App pins the request to the Bluetooth network, so it works with Wi-Fi on
-- [ ] Confirm on the watch: with Wi-Fi on, the Bluetooth build shows `200 pong` (watch was off the network when tried on 2026-11-28)
+- [x] App pins the request to the Bluetooth network (not enough with Wi-Fi on, see next)
+- [x] Found: with Wi-Fi on, the Bluetooth route connects but never returns data (read timeout)
+- [x] App routes by active network: Wi-Fi → home-LAN URL over Wi-Fi; otherwise tailnet URL over Bluetooth
+- [ ] Confirm on the watch: Wi-Fi on shows `200 pong · wifi`; Wi-Fi off shows `200 pong · bluetooth`
 
 ## 1. Spike: a watch app that talks
 - [ ] Record a clip on button press, play it back

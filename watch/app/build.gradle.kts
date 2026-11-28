@@ -5,12 +5,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Override with ./gradlew assembleDebug -PserverUrl=http://host:port
+// Override with ./gradlew assembleDebug -PserverUrl=http://host:port -PhomeUrl=http://host:port
 // (a different host also needs res/xml/network_security_config.xml updated).
+// serverUrl: tailnet address, reached over the phone's Bluetooth proxy.
+// homeUrl: home-LAN address, used when the watch is on Wi-Fi.
 val serverUrl = providers.gradleProperty("serverUrl").getOrElse("http://100.64.0.1:8080").trimEnd('/')
-// Fail the build instead of a runtime CLEARTEXT error: http is allowlisted for this host only.
-require(serverUrl.startsWith("https://") || URI(serverUrl).host == "100.64.0.1") {
-    "http serverUrl host must be in res/xml/network_security_config.xml (and here)"
+val homeUrl = providers.gradleProperty("homeUrl").getOrElse("http://192.168.1.10:8080").trimEnd('/')
+// Fail the build instead of a runtime CLEARTEXT error: http is allowlisted for these hosts only.
+for (url in listOf(serverUrl, homeUrl)) {
+    require(url.startsWith("https://") || URI(url).host in setOf("100.64.0.1", "192.168.1.10")) {
+        "http host of $url must be in res/xml/network_security_config.xml (and here)"
+    }
 }
 
 android {
@@ -24,6 +29,7 @@ android {
         versionCode = 1
         versionName = "0.1"
         buildConfigField("String", "SERVER_URL", "\"$serverUrl\"")
+        buildConfigField("String", "HOME_URL", "\"$homeUrl\"")
     }
 
     buildFeatures {

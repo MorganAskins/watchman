@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Cleartext only to the server's tailnet IP; everything else stays HTTPS-only. -->
+    <!-- Cleartext only to the server's tailnet and home-LAN IPs; everything else stays HTTPS-only. -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">100.64.0.1</domain>
+        <domain includeSubdomains="false">192.168.1.10</domain>
     </domain-config>
 </network-security-config>
