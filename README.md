@@ -36,8 +36,11 @@ by voice.
   `X-Transcript` / `X-Answer` headers (percent-encoded UTF-8), stage times in `Server-Timing`
 - `POST /prompt`: from a service: `{ service, message, choices?, callback, ttl }`
   → watchman speaks it on the watch; the answer goes to `callback`
-- `GET /audio/{id}`: a reply or prompt clip for the watch to play
-- `POST /device`: the watch registers its push token
+- `POST /notify`: from a service (bearer `WATCHMAN_NOTIFY_TOKEN`): `{ "text" }` (1–1000 characters)
+  → `{ "id" }` after a push to the watch. 401 bad token, 400 bad body, 413 over 16 KiB, 503 push not
+  configured, 409 no device registered, 502 push failed (body names the FCM error, e.g. `UNREGISTERED`)
+- `GET /message/{id}`: a pushed message as speech (WAV), its text in `X-Text` (percent-encoded); 404 unknown id
+- `POST /device`: the watch registers its push token, `{ "token" }` (unauthenticated for now)
 
 watchman runs on my always-on server and is reachable only on my Tailscale
 network. Services and the watch also authenticate with bearer tokens.
@@ -214,3 +217,23 @@ no tool ("capital of Sweden?") 0.63 s / 2.0 s (was ~1.9 s for `claude -p` per ca
 follow-up from memory 0.62 s / 2.1 s; one Linear lookup ("status of BEE-279?")
 1.8 s / 3.7 s; both accounts ("assigned to me?") 2.9 s / 5.2 s. Speech-to-text is
 a steady ~1 s; text-to-speech grows with the answer (0.4–1.3 s).
+
+## Push (step 4, first cut)
+
+A service sends text; the watch buzzes, and a tap plays it.
+
+- **Server env:** `WATCHMAN_FCM_SA` is the path to the Firebase service-account JSON
+  (`project_id` is read from it; nothing from it is ever logged). `WATCHMAN_NOTIFY_TOKEN`
+  is the bearer token services must send. Unset either and `/notify` refuses (503 / 401).
+- **Send:**
+  ```sh
+  curl -sS -H "Authorization: Bearer $WATCHMAN_NOTIFY_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"text":"Build finished"}' http://100.64.0.1:8080/notify
+  ```
+- **Watch:** registers its FCM token (`POST /device`) on every start and whenever the token
+  changes. A push buzzes, dings if the ringer is on, and posts a notification; tapping it
+  opens Watchman, which fetches `/message/{id}`, plays it and shows the text.
+- **Privacy:** the push carries only `type` and `id`; the text stays on the server and is
+  fetched over the tailnet. Messages are kept in memory (last 50) and lost on restart.
+- **Build:** `watch/app/google-services.json` (from the Firebase console) is needed to build
+  the watch app and is gitignored.

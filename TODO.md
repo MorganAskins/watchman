@@ -19,7 +19,8 @@
 - [x] Upload the clip to a dummy server and play a clip it returns (server echo verified with curl)
 - [ ] Confirm on the watch: hold, speak, release → hear the clip back (owner)
 - [ ] Map double press of Home to open the app (on-watch steps in README; adb route not checked, watch was offline)
-- [ ] Receive an FCM push on the watch and play a clip from it
+- [x] Receive an FCM push on the watch and play a clip from it (built)
+- [ ] Confirm on the watch: `/notify` → buzz → tap → hear it (owner)
 
 ## 2. Server (Rust), voice loop
 - [x] axum server: `POST /talk` takes audio, returns reply audio
@@ -42,6 +43,7 @@
 - [ ] Confirm before anything that changes state ("Merge #167?" → "yes")
 
 ## 4. Services calling me
+- [x] `POST /notify` (bearer) → FCM signal → watch fetches `/message/{id}`
 - [ ] `POST /prompt` → text-to-speech → push to watch → chime + play
 - [ ] Spoken answer → transcript → LLM maps it to the choice → callback
 - [ ] Expiry with a default answer
@@ -49,4 +51,4 @@
 ## 5. Deploy
 - [ ] Run on the always-on server, listening on its tailnet address only
 - [ ] HTTPS via `tailscale cert` (MagicDNS name)
-- [ ] Bearer tokens for watch and services anyway (tailnet is the first lock, not the only one)
+- [ ] Bearer tokens for watch and services anyway (tailnet is the first lock, not the only one); `/device` is unauthenticated

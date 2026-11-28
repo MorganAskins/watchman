@@ -2,6 +2,7 @@ package watchman.ping
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
@@ -71,6 +72,7 @@ import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.lazy.TransformationSpec
 import androidx.wear.compose.material3.lazy.rememberTransformationSpec
 import androidx.wear.compose.material3.lazy.transformedHeight
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +80,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -87,12 +90,15 @@ import java.net.URLDecoder
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val TAG = "watchman"
 private const val CLIP_TYPE = "audio/mp4"
 private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30 s
+// The activity is exported (launcher), so an id extra from another app is untrusted.
+internal val MESSAGE_ID = Regex("[0-9a-f]{32}")
 
 // Warm amber on true black: OLED-friendly, and nothing like the default Wear purple.
 private val WatchmanColors = ColorScheme(
@@ -124,8 +130,27 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Debug builds only: `adb shell am start ... --es state <name>` shows a canned screen for screenshots.
         if (BuildConfig.DEBUG && savedInstanceState == null) intent.getStringExtra("state")?.let(vm::forceState)
+        if (savedInstanceState == null) {
+            openMessage(intent)
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
+                if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
+                else Log.w(TAG, "fcm token: ${t.exception}")
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
         setContent { MaterialTheme(colorScheme = WatchmanColors) { TalkScreen(vm) } }
     }
+
+    // A notification tap while the activity is already open (singleTop).
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openMessage(intent)
+    }
+
+    private fun openMessage(intent: Intent) =
+        intent.getStringExtra("id")?.takeIf { it.matches(MESSAGE_ID) }?.let { vm.message(applicationContext, it) }
 }
 
 sealed interface Phase {
@@ -205,14 +230,19 @@ class TalkViewModel : ViewModel() {
         r.release()
         if (!ok) return show(Phase.Error, "too short")
         show(Phase.Sending, "sending")
-        job = viewModelScope.launch { talk(context) }
+        job = viewModelScope.launch { reply(context, "/talk") { n, u -> post(n, u, clipFile(context).readBytes()) } }
     }
 
-    // Uploads the recorded clip over the routed network, then plays the reply with its text on screen.
-    private suspend fun talk(context: Context) {
-        val (route, url, reply) = withContext(Dispatchers.IO) {
-            routed(context, "/talk") { network, url -> post(network, url, clipFile(context).readBytes()) }
-        }
+    // A pushed message: fetched and played like a talk reply.
+    fun message(context: Context, id: String) {
+        if (job?.isActive == true || recorder != null) return
+        show(Phase.Sending, "fetching")
+        job = viewModelScope.launch { reply(context, "/message/$id") { n, u -> getMessage(n, u) } }
+    }
+
+    // Fetches path over the routed network, then plays the reply with its text on screen.
+    private suspend fun reply(context: Context, path: String, block: (Network, String) -> Triple<ByteArray, String, String>) {
+        val (route, url, reply) = withContext(Dispatchers.IO) { routed(context, path, block) }
         try {
             val (audio, heard, answer) = reply.getOrThrow()
             val file = File(context.cacheDir, "reply.wav")
@@ -469,17 +499,56 @@ private fun post(network: Network, url: String, clip: ByteArray): Triple<ByteArr
         conn.setRequestProperty("Content-Type", CLIP_TYPE)
         conn.setFixedLengthStreamingMode(clip.size)
         conn.outputStream.use { it.write(clip) }
-        if (conn.responseCode !in 200..299) {
-            // The server's reason is one short line; cap anything else (e.g. a proxy's HTML page).
-            val reason = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300)
-            throw HttpError(conn.responseCode, reason)
-        }
-        // The server percent-encodes both texts (headers are ASCII only).
-        fun header(name: String) = URLDecoder.decode(conn.getHeaderField(name).orEmpty(), "UTF-8")
-        return Triple(conn.inputStream.use { it.readBytes() }, header("X-Transcript"), header("X-Answer"))
+        conn.check()
+        return Triple(conn.inputStream.use { it.readBytes() }, conn.text("X-Transcript"), conn.text("X-Answer"))
     } finally {
         conn.disconnect()
     }
+}
+
+// Throws HttpError on a non-2xx status; the server's reason is one short line, so cap anything else (e.g. a proxy's HTML page).
+private fun HttpURLConnection.check() {
+    if (responseCode !in 200..299)
+        throw HttpError(responseCode, errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300))
+}
+
+// The server percent-encodes texts in headers (ASCII only).
+private fun HttpURLConnection.text(name: String) = URLDecoder.decode(getHeaderField(name).orEmpty(), "UTF-8")
+
+// GETs a pushed message: WAV, no transcript, and the text from X-Text.
+private fun getMessage(network: Network, url: String): Triple<ByteArray, String, String> {
+    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 30_000 // Piper runs before the first byte
+    try {
+        conn.check()
+        return Triple(conn.inputStream.use { it.readBytes() }, "", conn.text("X-Text"))
+    } finally {
+        conn.disconnect()
+    }
+}
+
+private fun postJson(network: Network, url: String, json: String) {
+    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 10_000
+    try {
+        val body = json.toByteArray()
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setFixedLengthStreamingMode(body.size)
+        conn.outputStream.use { it.write(body) }
+        conn.check()
+    } finally {
+        conn.disconnect()
+    }
+}
+
+// Sends the push token to the server over the routed network. Blocking: call off the main thread.
+fun registerDevice(context: Context, token: String) {
+    val (route, url, r) = routed(context, "/device") { n, u -> postJson(n, u, JSONObject().put("token", token).toString()) }
+    Log.i(TAG, r.fold({ "device registered · $route" }, { "device: ${errorStatus(it)} · $route\n${errorDetail(url, it)}" }))
 }
 
 private fun <T> viaBluetooth(cm: ConnectivityManager, block: (Network) -> T): T {
