@@ -11,41 +11,66 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
+import androidx.wear.compose.foundation.lazy.TransformingLazyColumnItemScope
+import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
+import androidx.wear.compose.material3.AppScaffold
+import androidx.wear.compose.material3.ButtonDefaults
+import androidx.wear.compose.material3.CircularProgressIndicator
+import androidx.wear.compose.material3.ColorScheme
 import androidx.wear.compose.material3.CompactButton
 import androidx.wear.compose.material3.MaterialTheme
+import androidx.wear.compose.material3.ScreenScaffold
+import androidx.wear.compose.material3.SurfaceTransformation
 import androidx.wear.compose.material3.Text
+import androidx.wear.compose.material3.lazy.TransformationSpec
+import androidx.wear.compose.material3.lazy.rememberTransformationSpec
+import androidx.wear.compose.material3.lazy.transformedHeight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,41 +94,85 @@ private const val TAG = "watchman"
 private const val CLIP_TYPE = "audio/mp4"
 private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30 s
 
+// Warm amber on true black: OLED-friendly, and nothing like the default Wear purple.
+private val WatchmanColors = ColorScheme(
+    primary = Color(0xFFFFB13D),
+    primaryDim = Color(0xFFD9952F),
+    primaryContainer = Color(0xFF4A2F00),
+    onPrimary = Color(0xFF2B1A00),
+    onPrimaryContainer = Color(0xFFFFD8A1),
+    surfaceContainerLow = Color(0xFF151412),
+    surfaceContainer = Color(0xFF1F1D1A),
+    surfaceContainerHigh = Color(0xFF2B2824),
+    onSurface = Color(0xFFF3EEE7),
+    onSurfaceVariant = Color(0xFFBDB4A8),
+    outline = Color(0xFF857C70),
+    outlineVariant = Color(0xFF4A443C),
+    background = Color.Black,
+    onBackground = Color(0xFFF3EEE7),
+    error = Color(0xFFFF6B81),
+    errorDim = Color(0xFFD95A6C),
+    errorContainer = Color(0xFF5C1622),
+    onError = Color(0xFF3D0010),
+    onErrorContainer = Color(0xFFFFD9DE),
+)
+
 class MainActivity : ComponentActivity() {
     private val vm: TalkViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { TalkScreen(vm) } }
+        // Debug builds only: `adb shell am start ... --es state <name>` shows a canned screen for screenshots.
+        if (BuildConfig.DEBUG && savedInstanceState == null) intent.getStringExtra("state")?.let(vm::forceState)
+        setContent { MaterialTheme(colorScheme = WatchmanColors) { TalkScreen(vm) } }
     }
+}
+
+sealed interface Phase {
+    data object Idle : Phase
+    data class Recording(val since: Long) : Phase // SystemClock.elapsedRealtime() at start
+    data object Sending : Phase
+    data object Playing : Phase
+    data object Done : Phase
+    data object Error : Phase
 }
 
 // Outlives activity recreation (rotation etc.), so an in-flight talk or ping is neither lost nor re-sent.
 class TalkViewModel : ViewModel() {
-    var result by mutableStateOf("hold to talk" to "${BuildConfig.SERVER_URL}\n${BuildConfig.HOME_URL}") // status to detail
+    var phase by mutableStateOf<Phase>(Phase.Idle)
+        private set
+    var result by mutableStateOf("" to "") // status to detail
+        private set
+    var transcript by mutableStateOf("")
+        private set
+    var pingResult by mutableStateOf<Triple<Boolean, String, String>?>(null) // ok, status, detail
         private set
     private var job: Job? = null
     private var recorder: MediaRecorder? = null
     private var limit: Job? = null
 
-    private fun show(status: String, detail: String = "") {
+    private fun show(phase: Phase, status: String, detail: String = "") {
+        this.phase = phase
         result = status to detail
-        Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
+        if (status.isNotEmpty()) Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
     }
 
     fun ping(context: Context) {
         if (job?.isActive == true || recorder != null) return
-        show("…")
+        pingResult = Triple(true, "…", "")
         job = viewModelScope.launch {
-            val (status, detail) = withContext(Dispatchers.IO) { pingServer(context) }
-            show(status, detail)
+            val r = withContext(Dispatchers.IO) { pingServer(context) }
+            pingResult = r
+            val (_, status, detail) = r
+            Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
         }
     }
 
-    fun micDenied() = show("no mic permission")
+    fun micDenied() = show(Phase.Error, "no mic permission")
 
-    fun startRecording(context: Context) {
-        if (job?.isActive == true || recorder != null) return
+    // True only if the mic is now recording.
+    fun startRecording(context: Context): Boolean {
+        if (job?.isActive == true || recorder != null) return false
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
             else @Suppress("DEPRECATION") MediaRecorder()
         try {
@@ -118,12 +187,14 @@ class TalkViewModel : ViewModel() {
             r.start()
         } catch (e: Exception) {
             r.release()
-            show("mic error", e.toString())
-            return
+            show(Phase.Error, "mic error", e.toString())
+            return false
         }
         recorder = r
-        show("recording")
+        transcript = ""
+        show(Phase.Recording(SystemClock.elapsedRealtime()), "recording")
         limit = viewModelScope.launch { delay(MAX_RECORDING_MS); stopAndSend(context) }
+        return true
     }
 
     fun stopAndSend(context: Context) {
@@ -132,8 +203,8 @@ class TalkViewModel : ViewModel() {
         limit?.cancel()
         val ok = try { r.stop(); true } catch (e: RuntimeException) { false } // throws if nothing was recorded
         r.release()
-        if (!ok) return show("too short")
-        show("sending")
+        if (!ok) return show(Phase.Error, "too short")
+        show(Phase.Sending, "sending")
         job = viewModelScope.launch { talk(context) }
     }
 
@@ -143,15 +214,32 @@ class TalkViewModel : ViewModel() {
             routed(context, "/talk") { network, url -> post(network, url, clipFile(context).readBytes()) }
         }
         try {
-            val (audio, text) = reply.getOrThrow()
+            val (audio, heard, answer) = reply.getOrThrow()
             val file = File(context.cacheDir, "reply.wav")
             withContext(Dispatchers.IO) { file.writeBytes(audio) }
-            show("playing", text)
+            transcript = if (heard.isBlank()) "" else "“$heard”"
+            show(Phase.Playing, "playing", answer)
             play(file)
-            show("done · $route", text)
+            show(Phase.Done, "done · $route", answer)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            show("${errorStatus(e)} · $route", errorDetail(url, e))
+            show(Phase.Error, "${errorStatus(e)} · $route", errorDetail(url, e))
+        }
+    }
+
+    // Debug-only canned states, so every screen can be screenshotted without a server or a voice.
+    fun forceState(state: String) {
+        val heard = "“what's the weather tomorrow?”"
+        val answer = "Mild and dry, around 14 degrees, with rain arriving after dark."
+        when (state) {
+            "idle" -> show(Phase.Idle, "")
+            "recording" -> show(Phase.Recording(SystemClock.elapsedRealtime()), "recording")
+            "sending" -> show(Phase.Sending, "sending")
+            "playing" -> { transcript = heard; show(Phase.Playing, "playing", answer) }
+            "answer" -> { transcript = heard; show(Phase.Done, "done · wifi", answer) }
+            "error" -> show(Phase.Error, "timeout · bluetooth",
+                "${BuildConfig.SERVER_URL}/talk\njava.net.SocketTimeoutException: timeout")
+            "ping" -> pingResult = Triple(true, "200 ok · wifi", "${BuildConfig.HOME_URL}/ping")
         }
     }
 
@@ -180,49 +268,149 @@ private suspend fun play(file: File) = suspendCancellableCoroutine { cont ->
     }
 }
 
-@androidx.compose.runtime.Composable
+
+@Composable
 fun TalkScreen(vm: TalkViewModel) {
     val context = LocalContext.current.applicationContext
-    val result = vm.result
+    val haptic = LocalHapticFeedback.current
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val phase = vm.phase
+    val (status, detail) = vm.result
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) vm.micDenied()
     }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        // Hold to record, release to send. A Box, since Button's click handling swallows press/release.
-        Box(
-            Modifier.size(96.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary)
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown()
-                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-                            != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            askMic.launch(Manifest.permission.RECORD_AUDIO)
-                            return@awaitEachGesture
+    val listState = rememberTransformingLazyColumnState()
+    val spec = rememberTransformationSpec()
+    AppScaffold {
+        ScreenScaffold(scrollState = listState) { contentPadding ->
+            TransformingLazyColumn(state = listState, contentPadding = contentPadding) {
+                item {
+                    // Hold to record, release to send. A Box, since Button's click handling swallows press/release.
+                    TalkButton(phase, Modifier, Modifier.pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown()
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                                != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                askMic.launch(Manifest.permission.RECORD_AUDIO)
+                                return@awaitEachGesture
+                            }
+                            val started = vm.startRecording(context)
+                            if (started) haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
+                            try {
+                                // Consume moves so the scrolling list can't take over the hold.
+                                do {
+                                    val event = awaitPointerEvent()
+                                    event.changes.forEach { it.consume() }
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                vm.stopAndSend(context) // also on cancel (e.g. recreation), so the mic is freed
+                                if (started) haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            }
                         }
-                        vm.startRecording(context)
-                        try {
-                            // Consume moves so the scrolling Column can't take over the hold.
-                            do {
-                                val event = awaitPointerEvent()
-                                event.changes.forEach { it.consume() }
-                            } while (event.changes.any { it.pressed })
-                        } finally {
-                            vm.stopAndSend(context) // also on cancel (e.g. recreation), so the mic is freed
+                    })
+                }
+                if (phase == Phase.Error && status.isNotEmpty()) {
+                    item { Text(status, edgeText(spec), colors.error, textAlign = TextAlign.Center, style = type.titleMedium) }
+                    if (detail.isNotEmpty()) item {
+                        Text(detail, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
+                            style = type.bodySmall)
+                    }
+                }
+                if ((phase == Phase.Playing || phase == Phase.Done) && vm.transcript.isNotEmpty()) item {
+                    Text(vm.transcript, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
+                        style = type.bodyMedium)
+                }
+                if ((phase == Phase.Playing || phase == Phase.Done) && detail.isNotEmpty()) item {
+                    Text(detail, edgeText(spec), colors.onSurface, textAlign = TextAlign.Center, style = type.bodyLarge)
+                }
+                if (phase == Phase.Done) item {
+                    Text(status, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
+                        style = type.labelSmall)
+                }
+                item {
+                    CompactButton(
+                        onClick = { vm.ping(context) },
+                        modifier = Modifier.transformedHeight(this, spec),
+                        colors = ButtonDefaults.filledTonalButtonColors(),
+                        transformation = SurfaceTransformation(spec),
+                    ) { Text("Ping") }
+                }
+                val ping = vm.pingResult
+                if (ping != null && ping.second.isNotBlank()) item {
+                    Text(ping.second, edgeText(spec), if (ping.first) colors.onSurface else colors.error,
+                        textAlign = TextAlign.Center, style = type.labelMedium)
+                }
+                item {
+                    Text(ping?.third?.takeIf { it.isNotEmpty() } ?: "${BuildConfig.SERVER_URL}\n${BuildConfig.HOME_URL}",
+                        edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center, style = type.bodyExtraSmall)
+                }
+            }
+        }
+    }
+}
+
+// Text that shrinks and fades at the round screen's top and bottom edges like the list's other items.
+private fun TransformingLazyColumnItemScope.edgeText(spec: TransformationSpec) =
+    Modifier.transformedHeight(this, spec)
+        .graphicsLayer { with(spec) { applyContainerTransformation(scrollProgress) } }
+        .fillMaxWidth().padding(horizontal = 8.dp)
+
+@Composable
+private fun TalkButton(phase: Phase, modifier: Modifier, touch: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(132.dp), contentAlignment = Alignment.Center) {
+            when (phase) {
+                is Phase.Recording -> PulseRing(colors.primary, 600)
+                Phase.Playing -> PulseRing(colors.primary.copy(alpha = 0.6f), 1800)
+                Phase.Sending -> CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 4.dp)
+                else -> {}
+            }
+            val fill = when (phase) {
+                is Phase.Recording -> colors.primary
+                Phase.Sending -> colors.surfaceContainerHigh
+                else -> colors.primaryContainer
+            }
+            Box(
+                Modifier.size(108.dp).clip(CircleShape).background(fill)
+                    .border(2.dp, if (phase == Phase.Sending) colors.outlineVariant else colors.primary, CircleShape)
+                    .then(touch), // only the disc records, so swipes beside it still scroll
+                contentAlignment = Alignment.Center,
+            ) {
+                when (phase) {
+                    is Phase.Recording -> {
+                        val secs by produceState(0L, phase) {
+                            while (true) {
+                                value = (SystemClock.elapsedRealtime() - phase.since) / 1000
+                                delay(250)
+                            }
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("${secs}s", color = colors.onPrimary, style = type.numeralSmall)
+                            Text("release", color = colors.onPrimary, style = type.labelMedium)
                         }
                     }
-                },
-            contentAlignment = Alignment.Center,
-        ) { Text("Hold to talk", color = MaterialTheme.colorScheme.onPrimary, textAlign = TextAlign.Center) }
-        Text(result.first, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
-        CompactButton(onClick = { vm.ping(context) }) { Text("Ping") }
-        // Round screen: keep long text ~12% in from each edge.
-        Text(result.second, Modifier.fillMaxWidth(0.76f), textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.bodySmall)
+                    Phase.Sending -> Text("Sending", color = colors.onSurface, style = type.titleMedium)
+                    Phase.Playing -> Text("Playing", color = colors.onPrimaryContainer, style = type.titleMedium)
+                    else -> Text("Hold\nto talk", color = colors.primary, textAlign = TextAlign.Center,
+                        style = type.titleMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PulseRing(color: Color, periodMs: Int) {
+    val t by rememberInfiniteTransition(label = "pulse").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(periodMs, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "t",
+    )
+    Canvas(Modifier.fillMaxSize()) {
+        drawCircle(color.copy(alpha = color.alpha * (1 - 0.7f * t)), radius = (57 + 6 * t).dp.toPx(),
+            style = Stroke(4.dp.toPx()))
     }
 }
 
@@ -252,9 +440,10 @@ private fun errorStatus(e: Throwable) = when (e) {
 
 private fun errorDetail(url: String, e: Throwable) = "$url\n$e" + (e.cause?.let { "\ncause: $it" } ?: "")
 
-private fun pingServer(context: Context): Pair<String, String> {
+// ok, status, detail
+private fun pingServer(context: Context): Triple<Boolean, String, String> {
     val (route, url, result) = routed(context, "/ping", ::get)
-    return result.fold({ "$it · $route" to url }, { "${errorStatus(it)} · $route" to errorDetail(url, it) })
+    return result.fold({ Triple(it.substringBefore(' ').toIntOrNull() in 200..299, "$it · $route", url) }, { Triple(false, "${errorStatus(it)} · $route", errorDetail(url, it)) })
 }
 
 private fun get(network: Network, url: String): String {
@@ -269,8 +458,8 @@ private fun get(network: Network, url: String): String {
     }
 }
 
-// POSTs the clip; returns the reply audio and "transcript\n\nanswer", or throws HttpError on a non-2xx status.
-private fun post(network: Network, url: String, clip: ByteArray): Pair<ByteArray, String> {
+// POSTs the clip; returns the reply audio, transcript and answer, or throws HttpError on a non-2xx status.
+private fun post(network: Network, url: String, clip: ByteArray): Triple<ByteArray, String, String> {
     val conn = network.openConnection(URL(url)) as HttpURLConnection
     conn.connectTimeout = 10_000
     conn.readTimeout = 60_000 // speech-to-text, Claude and text-to-speech all run before the first byte
@@ -287,8 +476,7 @@ private fun post(network: Network, url: String, clip: ByteArray): Pair<ByteArray
         }
         // The server percent-encodes both texts (headers are ASCII only).
         fun header(name: String) = URLDecoder.decode(conn.getHeaderField(name).orEmpty(), "UTF-8")
-        val text = "\u201c${header("X-Transcript")}\u201d\n\n${header("X-Answer")}"
-        return conn.inputStream.use { it.readBytes() } to text
+        return Triple(conn.inputStream.use { it.readBytes() }, header("X-Transcript"), header("X-Answer"))
     } finally {
         conn.disconnect()
     }
