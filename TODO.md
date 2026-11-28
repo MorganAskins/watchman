@@ -15,9 +15,10 @@
 - [ ] Confirm on the watch: Wi-Fi off shows `200 pong · bluetooth` (owner turns Wi-Fi off)
 
 ## 1. Spike: a watch app that talks
-- [x] Record a clip on button press, play it back
-- [x] Upload the clip to a dummy server and play a clip it returns
-- [ ] Map double press of Home to open the app
+- [x] Record a clip on button press, play it back (built; not yet run on the watch)
+- [x] Upload the clip to a dummy server and play a clip it returns (server echo verified with curl)
+- [ ] Confirm on the watch: hold, speak, release → hear the clip back (owner)
+- [ ] Map double press of Home to open the app (on-watch steps in README; adb route not checked, watch was offline)
 - [ ] Receive an FCM push on the watch and play a clip from it
 
 ## 2. Server (Rust), voice loop

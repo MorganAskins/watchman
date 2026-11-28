@@ -129,3 +129,6 @@ Question: can the watch record a clip, send it, and play a reply?
   or the error and route (`timeout · bluetooth`, `413 · wifi`, `too short`,
   `mic error`). Each status is logged under tag `watchman`:
   `adb logcat -s watchman`.
+- **Open with a double press of Home:** on the watch, Settings → Advanced
+  features → Customize keys → Double press → choose *Watchman*. Not yet
+  checked whether this can be set over adb (watch was offline when tried).
