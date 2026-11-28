@@ -28,9 +28,9 @@
 - [x] Text-to-speech: Piper `en_US-lessac-medium`, self-hosted
 - [x] Watch shows transcript and answer while the reply plays; recording capped at 30 s
 - [x] Server rejects uploads over 512 KiB, keeps only the last 50 clips
-- [ ] Measure round-trip latency with Claude (needs `ANTHROPIC_API_KEY` on the server); speech alone ~1.65 s
+- [x] Measure round-trip latency with Claude: ~3.3 s (`claude -p` haiku ~1.9 s, of which ~1.2 s CLI start-up)
 - [ ] Confirm on the watch: ask a question, hear the answer, ask a follow-up (owner)
-- [ ] Whisper hears "you" in silence; consider VAD (`--vad`) if it bites
+- [x] Whisper hears "you" in silence: fillers count as nothing heard (VAD `--vad` if more slip through)
 - [ ] Custom voice for Piper
 
 ## 3. Services as tools
