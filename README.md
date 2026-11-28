@@ -115,7 +115,7 @@ Question: can the watch record a clip, send it, and play a reply?
 
 - **Server:** `POST /talk`, body = the raw clip, `Content-Type` as recorded
   (the app sends `audio/mp4`, AAC mono 16 kHz 32 kbps). The clip is saved to
-  `$WATCHMAN_DATA` (default `/tmp/watchman`) as `clip-<nanos>`, logged with its
+  `$WATCHMAN_DATA` (default `$TMPDIR/watchman`, i.e. `/tmp/watchman`) as `clip-<nanos>`, logged with its
   size, and echoed back with the same `Content-Type`. Empty body → 400, over
   2 MiB → 413. Try it:
   ```sh

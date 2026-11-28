@@ -23,14 +23,17 @@ async fn talk(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
         return Err((StatusCode::BAD_REQUEST, "empty clip"));
     }
     let dir = std::env::var_os("WATCHMAN_DATA")
+        .filter(|v| !v.is_empty())
         .map(Into::into)
         .unwrap_or_else(|| std::env::temp_dir().join("watchman"));
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    // shortcut: clips are never deleted; prune once real replies replace the echo.
     let path = dir.join(format!("clip-{nanos}"));
-    let saved = match tokio::fs::create_dir_all(&dir).await {
-        Ok(()) => tokio::fs::write(&path, &body).await,
-        Err(e) => Err(e),
-    };
+    let saved = async {
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(&path, &body).await
+    }
+    .await;
     if let Err(e) = saved {
         eprintln!("talk: saving {} failed: {e}", path.display());
         return Err((StatusCode::INTERNAL_SERVER_ERROR, "could not save clip"));
@@ -68,13 +71,13 @@ mod tests {
         assert_eq!(&body[..], b"pong");
     }
 
-    fn talk(body: Vec<u8>) -> Request<Body> {
+    fn talk_req(body: Vec<u8>) -> Request<Body> {
         Request::post("/talk").header(CONTENT_TYPE, "audio/mp4").body(Body::from(body)).unwrap()
     }
 
     #[tokio::test]
     async fn talk_echoes_clip() {
-        let res = app().oneshot(talk(b"clip".to_vec())).await.unwrap();
+        let res = app().oneshot(talk_req(b"clip".to_vec())).await.unwrap();
         assert_eq!(res.status(), 200);
         assert_eq!(res.headers()[CONTENT_TYPE], "audio/mp4");
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
@@ -83,9 +86,9 @@ mod tests {
 
     #[tokio::test]
     async fn talk_rejects_empty_and_oversized() {
-        let res = app().oneshot(talk(vec![])).await.unwrap();
+        let res = app().oneshot(talk_req(vec![])).await.unwrap();
         assert_eq!(res.status(), 400);
-        let res = app().oneshot(talk(vec![0; TALK_LIMIT + 1])).await.unwrap();
+        let res = app().oneshot(talk_req(vec![0; TALK_LIMIT + 1])).await.unwrap();
         assert_eq!(res.status(), 413);
     }
 }

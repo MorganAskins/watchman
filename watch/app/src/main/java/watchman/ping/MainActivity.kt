@@ -18,7 +18,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -94,6 +95,8 @@ class TalkViewModel : ViewModel() {
             show(status, detail)
         }
     }
+
+    fun micDenied() = show("no mic permission")
 
     fun startRecording(context: Context) {
         if (job?.isActive == true || recorder != null) return
@@ -174,7 +177,9 @@ private suspend fun play(file: File) = suspendCancellableCoroutine { cont ->
 fun TalkScreen(vm: TalkViewModel) {
     val context = LocalContext.current.applicationContext
     val result = vm.result
-    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) vm.micDenied()
+    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
@@ -184,17 +189,25 @@ fun TalkScreen(vm: TalkViewModel) {
         Box(
             Modifier.size(96.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary)
                 .pointerInput(Unit) {
-                    detectTapGestures(onPress = {
+                    awaitEachGesture {
+                        awaitFirstDown()
                         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                             != PackageManager.PERMISSION_GRANTED
                         ) {
                             askMic.launch(Manifest.permission.RECORD_AUDIO)
-                        } else {
-                            vm.startRecording(context)
-                            tryAwaitRelease()
-                            vm.stopAndSend(context)
+                            return@awaitEachGesture
                         }
-                    })
+                        vm.startRecording(context)
+                        try {
+                            // Consume moves so the scrolling Column can't take over the hold.
+                            do {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            vm.stopAndSend(context) // also on cancel (e.g. recreation), so the mic is freed
+                        }
+                    }
                 },
             contentAlignment = Alignment.Center,
         ) { Text("Hold to talk", color = MaterialTheme.colorScheme.onPrimary, textAlign = TextAlign.Center) }
