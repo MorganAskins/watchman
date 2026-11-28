@@ -20,7 +20,7 @@
 - [ ] Confirm on the watch: hold, speak, release → hear the clip back (owner)
 - [ ] Map double press of Home to open the app (on-watch steps in README; adb route not checked, watch was offline)
 - [x] Receive an FCM push on the watch and play a clip from it (built)
-- [ ] Confirm on the watch: `/notify` → buzz → tap → hear it (owner)
+- [ ] Confirm on the watch: `/notify` → notification sound/buzz → tap → hear it (owner)
 
 ## 2. Server (Rust), voice loop
 - [x] axum server: `POST /talk` takes audio, returns reply audio
@@ -47,6 +47,7 @@
 - [ ] `POST /prompt` → text-to-speech → push to watch → chime + play
 - [ ] Spoken answer → transcript → LLM maps it to the choice → callback
 - [ ] Expiry with a default answer
+- [ ] Retry a failed push-token registration (now: the next app start re-registers)
 
 ## 5. Deploy
 - [ ] Run on the always-on server, listening on its tailnet address only

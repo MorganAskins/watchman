@@ -38,8 +38,10 @@ by voice.
   → watchman speaks it on the watch; the answer goes to `callback`
 - `POST /notify`: from a service (bearer `WATCHMAN_NOTIFY_TOKEN`): `{ "text" }` (1–1000 characters)
   → `{ "id" }` after a push to the watch. 401 bad token, 400 bad body, 413 over 16 KiB, 503 push not
-  configured, 409 no device registered, 502 push failed (body names the FCM error, e.g. `UNREGISTERED`)
-- `GET /message/{id}`: a pushed message as speech (WAV), its text in `X-Text` (percent-encoded); 404 unknown id
+  configured, 409 no device registered, 500 device token unreadable, 502 push failed (body names the FCM
+  error, e.g. `UNREGISTERED`); a failed push forgets the message
+- `GET /message/{id}`: a pushed message as speech (WAV), its text in `X-Text` (percent-encoded); 404 unknown id.
+  Speech made once: pre-warmed right after the push, then cached with the message
 - `POST /device`: the watch registers its push token, `{ "token" }` (unauthenticated for now)
 
 watchman runs on my always-on server and is reachable only on my Tailscale
@@ -231,8 +233,11 @@ A service sends text; the watch buzzes, and a tap plays it.
     -d '{"text":"Build finished"}' http://100.64.0.1:8080/notify
   ```
 - **Watch:** registers its FCM token (`POST /device`) on every start and whenever the token
-  changes. A push buzzes, dings if the ringer is on, and posts a notification; tapping it
-  opens Watchman, which fetches `/message/{id}`, plays it and shows the text.
+  changes. A push posts a notification whose channel uses the default sound and vibration, so
+  ringer mode, Do Not Disturb and Bedtime apply. Tapping it opens Watchman, which fetches
+  `/message/{id}`, plays it and shows the text. A tap cuts short a reply that is playing;
+  mid-recording, the message plays after that talk's reply. If speech fails, the text still
+  shows. Without notification permission the push is only logged.
 - **Privacy:** the push carries only `type` and `id`; the text stays on the server and is
   fetched over the tailnet. Messages are kept in memory (last 50) and lost on restart.
 - **Build:** `watch/app/google-services.json` (from the Firebase console) is needed to build

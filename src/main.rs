@@ -36,8 +36,11 @@ struct AppState {
     dir: PathBuf,
     notify_token: Option<Arc<str>>,                              // WATCHMAN_NOTIFY_TOKEN
     fcm: Option<Arc<fcm::Fcm>>,                                  // None: WATCHMAN_FCM_SA unset
-    messages: Arc<std::sync::Mutex<VecDeque<(String, String)>>>, // (id, text), newest last
+    messages: Arc<std::sync::Mutex<VecDeque<(String, Message)>>>, // (id, message), newest last
 }
+
+// Text and its WAV, synthesized once: by the warm-up after the push, or by the first fetch.
+type Message = (String, Arc<tokio::sync::OnceCell<Bytes>>);
 
 fn app() -> Router {
     app_with(state(Default::default()))
@@ -153,16 +156,23 @@ fn new_id() -> std::io::Result<String> {
 }
 
 // shortcut: in memory, lost on restart; a file store if messages must survive restarts.
-fn remember(s: &AppState, id: &str, text: &str) {
+// shortcut: up to 50 cached WAVs (~2.6 MB per 1000-char message at 22 kHz); lower KEEP_MESSAGES if memory bites.
+fn remember(s: &AppState, id: &str, text: &str) -> Arc<tokio::sync::OnceCell<Bytes>> {
+    let wav = Arc::<tokio::sync::OnceCell<Bytes>>::default();
     let mut m = s.messages.lock().unwrap();
-    m.push_back((id.into(), text.into()));
+    m.push_back((id.into(), (text.into(), wav.clone())));
     if m.len() > KEEP_MESSAGES {
         m.pop_front();
     }
+    wav
 }
 
-fn recall(s: &AppState, id: &str) -> Option<String> {
-    s.messages.lock().unwrap().iter().find(|(i, _)| i == id).map(|(_, t)| t.clone())
+fn recall(s: &AppState, id: &str) -> Option<Message> {
+    s.messages.lock().unwrap().iter().find(|(i, _)| i == id).map(|(_, m)| m.clone())
+}
+
+fn forget(s: &AppState, id: &str) {
+    s.messages.lock().unwrap().retain(|(i, _)| i != id);
 }
 
 fn authorized(s: &AppState, headers: &HeaderMap) -> bool {
@@ -185,42 +195,59 @@ async fn notify(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
     let Some(fcm) = &s.fcm else {
         return (StatusCode::SERVICE_UNAVAILABLE, "push not configured (WATCHMAN_FCM_SA)").into_response();
     };
-    let device = tokio::fs::read_to_string(s.dir.join(FCM_TOKEN_FILE)).await.unwrap_or_default();
+    let device = match tokio::fs::read_to_string(s.dir.join(FCM_TOKEN_FILE)).await {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            eprintln!("notify: reading device token failed: {}", e.kind());
+            return (StatusCode::INTERNAL_SERVER_ERROR, "could not read device token").into_response();
+        }
+    };
     if device.trim().is_empty() {
         return (StatusCode::CONFLICT, "no device registered").into_response();
     }
     let Ok(id) = new_id() else { return (StatusCode::INTERNAL_SERVER_ERROR, "no id").into_response() };
-    remember(&s, &id, text); // before the push: the watch may fetch as soon as it arrives
+    let wav = remember(&s, &id, text); // before the push: the watch may fetch as soon as it arrives
     if let Err(e) = fcm.send(device.trim(), "message", &id).await {
+        forget(&s, &id); // failed pushes must not fill the store; the caller's retry stores it afresh
         eprintln!("notify: push failed: {e}");
         return (StatusCode::BAD_GATEWAY, format!("push failed: {e}\n")).into_response();
     }
     println!("notify: pushed a message ({} chars)", text.chars().count());
+    // Piper runs now, so the tap plays at once; a fetch meanwhile waits for this same run.
+    let (dir, text) = (s.dir.clone(), text.to_string());
+    tokio::spawn(async move {
+        if let Err(e) = wav.get_or_try_init(|| speak(&dir, &text)).await {
+            eprintln!("notify: tts warm-up failed: {e}");
+        }
+    });
     axum::Json(json!({"id": id})).into_response()
 }
 
-// The id is the capability. Kept until pruned (last 50), so a failed fetch can be retried.
+// The id is the capability. Kept until pruned (last 50), so a failed fetch can be retried; the WAV is made once.
 async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
-    let Some(text) = recall(&s, &id) else { return (StatusCode::NOT_FOUND, "no such message").into_response() };
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let tmp = TempFiles([s.dir.join(format!("message-{nanos}.wav"))]);
-    let audio = async {
-        private_dir(&s.dir).await.map_err(|e| e.to_string())?;
-        speech::synthesize(&text, &tmp.0[0]).await?;
-        tokio::fs::read(&tmp.0[0]).await.map_err(|e| e.to_string())
-    }
-    .await;
+    let Some((text, wav)) = recall(&s, &id) else { return (StatusCode::NOT_FOUND, "no such message").into_response() };
+    let audio = wav.get_or_try_init(|| speak(&s.dir, &text)).await;
     let mut headers = vec![(HeaderName::from_static("x-text"), pct(&cap(&text, ANSWER_HEADER_CHARS)))];
     match audio {
         Ok(audio) => {
             headers.push((CONTENT_TYPE, "audio/wav".into()));
-            (headers_map(headers), audio).into_response()
+            (headers_map(headers), audio.clone()).into_response()
         }
         Err(e) => {
             eprintln!("message: tts failed: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, headers_map(headers), format!("tts failed: {e}\n")).into_response()
         }
     }
+}
+
+// Piper → WAV bytes, through a temp file deleted on drop.
+async fn speak(dir: &Path, text: &str) -> Result<Bytes, String> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = TempFiles([dir.join(format!("message-{nanos}.wav"))]);
+    private_dir(dir).await.map_err(|e| e.to_string())?;
+    speech::synthesize(text, &tmp.0[0]).await?;
+    tokio::fs::read(&tmp.0[0]).await.map(Bytes::from).map_err(|e| e.to_string())
 }
 
 async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response {
@@ -454,7 +481,7 @@ mod tests {
         assert_eq!(status, 502);
         assert!(body.contains("service account"), "{body}");
         assert!(!body.contains("secret words"), "{body}");
-        assert_eq!(s.messages.lock().unwrap().len(), 1);
+        assert!(s.messages.lock().unwrap().is_empty(), "failed push must forget the message");
     }
 
     #[test]
@@ -463,9 +490,31 @@ mod tests {
         for i in 0..=KEEP_MESSAGES {
             remember(&s, &i.to_string(), "t");
         }
-        assert_eq!(recall(&s, "0"), None);
-        assert_eq!(recall(&s, &KEEP_MESSAGES.to_string()).as_deref(), Some("t"));
-        assert_eq!(recall(&s, "nope"), None);
+        assert!(recall(&s, "0").is_none());
+        assert_eq!(recall(&s, &KEEP_MESSAGES.to_string()).map(|m| m.0).as_deref(), Some("t"));
+        assert!(recall(&s, "nope").is_none());
+    }
+
+    #[tokio::test]
+    async fn notify_token_read_error_is_500() {
+        let s = test_state("token-dir", Some("s3cret"), true);
+        std::fs::create_dir_all(s.dir.join(FCM_TOKEN_FILE)).unwrap(); // a directory: read fails, not NotFound
+        let (status, _, body) = send(&s, json_req("/notify", Some("Bearer s3cret"), r#"{"text":"hi"}"#)).await;
+        std::fs::remove_dir_all(&s.dir).unwrap();
+        assert_eq!(status, 500);
+        assert!(!body.contains(s.dir.to_str().unwrap()), "{body}");
+    }
+
+    #[tokio::test]
+    async fn message_serves_cached_wav() {
+        let s = test_state("cached", None, false);
+        let id = new_id().unwrap();
+        remember(&s, &id, "hi").set(Bytes::from_static(b"RIFF")).unwrap();
+        let (status, headers, body) = send(&s, Request::get(format!("/message/{id}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, 200);
+        assert_eq!(headers[CONTENT_TYPE], "audio/wav");
+        assert_eq!(headers["x-text"], "hi");
+        assert_eq!(body, "RIFF");
     }
 
     #[tokio::test]

@@ -35,6 +35,9 @@ impl Fcm {
         if status.is_success() {
             return Ok(());
         }
+        if matches!(status.as_u16(), 401 | 403) {
+            *self.cache.lock().await = None; // token revoked or rotated: mint a fresh one on the next send
+        }
         let err: Value = res.json().await.unwrap_or_default();
         let code = err["error"]["details"]
             .as_array()

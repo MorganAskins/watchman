@@ -94,7 +94,7 @@ import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val TAG = "watchman"
+internal const val TAG = "watchman"
 private const val CLIP_TYPE = "audio/mp4"
 private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30 s
 // The activity is exported (launcher), so an id extra from another app is untrusted.
@@ -131,7 +131,7 @@ class MainActivity : ComponentActivity() {
         // Debug builds only: `adb shell am start ... --es state <name>` shows a canned screen for screenshots.
         if (BuildConfig.DEBUG && savedInstanceState == null) intent.getStringExtra("state")?.let(vm::forceState)
         if (savedInstanceState == null) {
-            openMessage(intent)
+            if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) openMessage(intent) // not again from Recents
             FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
                 if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
                 else Log.w(TAG, "fcm token: ${t.exception}")
@@ -175,6 +175,7 @@ class TalkViewModel : ViewModel() {
     private var job: Job? = null
     private var recorder: MediaRecorder? = null
     private var limit: Job? = null
+    private var waiting: String? = null // a message tapped mid-recording; fetched after that talk
 
     private fun show(phase: Phase, status: String, detail: String = "") {
         this.phase = phase
@@ -190,7 +191,7 @@ class TalkViewModel : ViewModel() {
             pingResult = r
             val (_, status, detail) = r
             Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
-        }
+        }.apply { invokeOnCompletion { if (it is CancellationException) pingResult = null } } // cut short by a message tap
     }
 
     fun micDenied() = show(Phase.Error, "no mic permission")
@@ -228,17 +229,27 @@ class TalkViewModel : ViewModel() {
         limit?.cancel()
         val ok = try { r.stop(); true } catch (e: RuntimeException) { false } // throws if nothing was recorded
         r.release()
-        if (!ok) return show(Phase.Error, "too short")
+        if (!ok) { show(Phase.Error, "too short"); fetchWaiting(context); return }
         show(Phase.Sending, "sending")
-        job = viewModelScope.launch { reply(context, "/talk") { n, u -> post(n, u, clipFile(context).readBytes()) } }
+        job = viewModelScope.launch {
+            // Speech-to-text, Claude and text-to-speech all run before the first byte.
+            reply(context, "/talk") { n, u -> post(n, u, CLIP_TYPE, clipFile(context).readBytes(), 60_000) {
+                Triple(inputStream.use { it.readBytes() }, text("X-Transcript"), text("X-Answer")) } }
+            fetchWaiting(context)
+        }
     }
 
-    // A pushed message: fetched and played like a talk reply.
+    // A pushed message, fetched and played like a talk reply. A tap means now: it cuts short a ping, fetch or
+    // playback (play() releases its player on cancel), but a recording keeps going and the message follows its reply.
     fun message(context: Context, id: String) {
-        if (job?.isActive == true || recorder != null) return
+        if (recorder != null) { waiting = id; return }
+        job?.cancel()
+        transcript = ""
         show(Phase.Sending, "fetching")
         job = viewModelScope.launch { reply(context, "/message/$id") { n, u -> getMessage(n, u) } }
     }
+
+    private fun fetchWaiting(context: Context) = waiting?.let { waiting = null; message(context, it) }
 
     // Fetches path over the routed network, then plays the reply with its text on screen.
     private suspend fun reply(context: Context, path: String, block: (Network, String) -> Triple<ByteArray, String, String>) {
@@ -253,7 +264,10 @@ class TalkViewModel : ViewModel() {
             show(Phase.Done, "done · $route", answer)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            show(Phase.Error, "${errorStatus(e)} · $route", errorDetail(url, e))
+            val text = (e as? HttpError)?.text.orEmpty()
+            // A message whose speech failed: show its text as the answer.
+            if (text.isNotEmpty()) show(Phase.Done, "${errorStatus(e)} no audio · $route", text)
+            else show(Phase.Error, "${errorStatus(e)} · $route", errorDetail(url, e))
         }
     }
 
@@ -446,7 +460,7 @@ private fun PulseRing(color: Color, periodMs: Int) {
 
 private class NoBluetoothLink : Exception("no Bluetooth network within 10s; is the phone connected?")
 
-private class HttpError(val code: Int, body: String) : IOException("HTTP $code $body")
+private class HttpError(val code: Int, body: String, val text: String = "") : IOException("HTTP $code $body")
 
 // Picks the route and runs block on it: route name, full URL, and the result or failure.
 // On Wi-Fi, call the LAN address over Wi-Fi: the Bluetooth proxy connects but never answers then.
@@ -488,28 +502,29 @@ private fun get(network: Network, url: String): String {
     }
 }
 
-// POSTs the clip; returns the reply audio, transcript and answer, or throws HttpError on a non-2xx status.
-private fun post(network: Network, url: String, clip: ByteArray): Triple<ByteArray, String, String> {
+// POSTs body; runs read on a 2xx response, else throws HttpError.
+private fun <T> post(network: Network, url: String, type: String, body: ByteArray, readMs: Int,
+                     read: HttpURLConnection.() -> T): T {
     val conn = network.openConnection(URL(url)) as HttpURLConnection
     conn.connectTimeout = 10_000
-    conn.readTimeout = 60_000 // speech-to-text, Claude and text-to-speech all run before the first byte
+    conn.readTimeout = readMs
     try {
         conn.requestMethod = "POST"
         conn.doOutput = true
-        conn.setRequestProperty("Content-Type", CLIP_TYPE)
-        conn.setFixedLengthStreamingMode(clip.size)
-        conn.outputStream.use { it.write(clip) }
+        conn.setRequestProperty("Content-Type", type)
+        conn.setFixedLengthStreamingMode(body.size)
+        conn.outputStream.use { it.write(body) }
         conn.check()
-        return Triple(conn.inputStream.use { it.readBytes() }, conn.text("X-Transcript"), conn.text("X-Answer"))
+        return conn.read()
     } finally {
         conn.disconnect()
     }
 }
 
 // Throws HttpError on a non-2xx status; the server's reason is one short line, so cap anything else (e.g. a proxy's HTML page).
-private fun HttpURLConnection.check() {
+private fun HttpURLConnection.check(text: String = "") {
     if (responseCode !in 200..299)
-        throw HttpError(responseCode, errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300))
+        throw HttpError(responseCode, errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300), text)
 }
 
 // The server percent-encodes texts in headers (ASCII only).
@@ -521,25 +536,9 @@ private fun getMessage(network: Network, url: String): Triple<ByteArray, String,
     conn.connectTimeout = 10_000
     conn.readTimeout = 30_000 // Piper runs before the first byte
     try {
-        conn.check()
-        return Triple(conn.inputStream.use { it.readBytes() }, "", conn.text("X-Text"))
-    } finally {
-        conn.disconnect()
-    }
-}
-
-private fun postJson(network: Network, url: String, json: String) {
-    val conn = network.openConnection(URL(url)) as HttpURLConnection
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 10_000
-    try {
-        val body = json.toByteArray()
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setFixedLengthStreamingMode(body.size)
-        conn.outputStream.use { it.write(body) }
-        conn.check()
+        val text = conn.text("X-Text") // before check(): a TTS failure (500) still carries the text
+        conn.check(text)
+        return Triple(conn.inputStream.use { it.readBytes() }, "", text)
     } finally {
         conn.disconnect()
     }
@@ -547,7 +546,7 @@ private fun postJson(network: Network, url: String, json: String) {
 
 // Sends the push token to the server over the routed network. Blocking: call off the main thread.
 fun registerDevice(context: Context, token: String) {
-    val (route, url, r) = routed(context, "/device") { n, u -> postJson(n, u, JSONObject().put("token", token).toString()) }
+    val (route, url, r) = routed(context, "/device") { n, u -> post(n, u, "application/json", JSONObject().put("token", token).toString().toByteArray(), 10_000) {} }
     Log.i(TAG, r.fold({ "device registered · $route" }, { "device: ${errorStatus(it)} · $route\n${errorDetail(url, it)}" }))
 }
 
