@@ -12,7 +12,18 @@ fn models() -> PathBuf {
 }
 
 // Runs cmd (feeding stdin if given) and returns stdout, or an error naming the tool and its stderr.
-pub(crate) async fn run(mut cmd: Command, stdin: Option<&str>) -> Result<String, String> {
+async fn run(cmd: Command, stdin: Option<&str>) -> Result<String, String> {
+    let name = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let out = output(cmd, stdin).await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{name} {}: {}", out.status, err.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+// Runs cmd (feeding stdin if given) to the end, whatever its exit status.
+pub(crate) async fn output(mut cmd: Command, stdin: Option<&str>) -> Result<std::process::Output, String> {
     let name = cmd.as_std().get_program().to_string_lossy().into_owned();
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -23,12 +34,7 @@ pub(crate) async fn run(mut cmd: Command, stdin: Option<&str>) -> Result<String,
         let mut pipe = child.stdin.take().expect("stdin piped");
         pipe.write_all(text.as_bytes()).await.map_err(|e| format!("{name} stdin: {e}"))?;
     } // pipe dropped here: EOF
-    let out = child.wait_with_output().await.map_err(|e| format!("{name}: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{name} {}: {}", out.status, err.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    child.wait_with_output().await.map_err(|e| format!("{name}: {e}"))
 }
 
 /// Any clip ffmpeg can read → 16 kHz mono 16-bit WAV (what whisper.cpp wants), cut at 30 s.
@@ -70,7 +76,7 @@ fn clean_transcript(raw: &str) -> String {
     let text = kept.split_whitespace().collect::<Vec<_>>().join(" ");
     let bare = text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     // What whisper hears in silence or a breath; nobody asks a watch just this.
-    if ["", "you", "thank you", "thanks for watching", "bye"].contains(&bare.as_str()) { String::new() } else { text }
+    if ["", "you", "thank you", "thanks for watching"].contains(&bare.as_str()) { String::new() } else { text }
 }
 
 #[cfg(test)]

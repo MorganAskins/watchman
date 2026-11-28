@@ -12,6 +12,7 @@ use axum::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::PermissionsExt;
 use tokio::io::AsyncWriteExt;
 
 // 30 s of the watch's 32 kbps AAC is ~120 KB; anything far bigger is not a watch clip.
@@ -52,7 +53,9 @@ async fn talk(State(s): State<AppState>, body: Bytes) -> Response {
     let clip = dir.join(format!("clip-{nanos}"));
     // Voice clips are private: owner-only directory and files.
     let saved = async {
-        tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).await?;
+        tokio::fs::create_dir_all(&dir).await?;
+        // Also tightens a directory left from an older build; ffmpeg/Piper temp WAVs live here too.
+        tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await?;
         let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&clip).await?;
         f.write_all(&body).await
     }

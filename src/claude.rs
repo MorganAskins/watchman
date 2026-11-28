@@ -47,13 +47,15 @@ pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String>
     cmd.args(["-p", "--model", MODEL, "--output-format", "json", "--system-prompt", SYSTEM])
         // Answer only: no tools, no user/project settings or hooks, no MCP servers, nothing saved.
         .args(["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
-        .arg("--no-session-persistence")
-        .current_dir(std::env::temp_dir()); // keep the repo's CLAUDE.md out of the prompt
+        .arg("--no-session-persistence");
     // Prompt on stdin, so a transcript starting with "-" can't be read as a flag.
-    let out = tokio::time::timeout(TIMEOUT, crate::speech::run(cmd, Some(&prompt)))
+    let out = tokio::time::timeout(TIMEOUT, crate::speech::output(cmd, Some(&prompt)))
         .await
         .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))??;
-    let reply: Value = serde_json::from_str(&out).map_err(|e| format!("claude: bad output: {e}"))?;
+    // On failure (e.g. signed out) the CLI exits non-zero with the reason in the JSON on stdout.
+    let reply: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        format!("claude {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim())
+    })?;
     let (answer, keep) = answer_text(&reply)?;
     if keep {
         convo.0.lock().await.remember(question, &answer);
@@ -71,7 +73,9 @@ fn answer_text(reply: &Value) -> Result<(String, bool), String> {
         Some("max_tokens") => return Err("claude: answer cut off at max_tokens".into()),
         _ => {}
     }
+    // History goes in as "User:/Assistant:" lines, so the model may echo the label back.
     let text = reply["result"].as_str().unwrap_or("").trim();
+    let text = text.strip_prefix("Assistant:").unwrap_or(text).trim();
     if text.is_empty() {
         return Err(format!("claude: no text (stop_reason {})", reply["stop_reason"]));
     }
@@ -100,6 +104,8 @@ mod tests {
     fn answer_text_keeps_only_real_answers() {
         let ok = json!({"is_error": false, "stop_reason": "end_turn", "result": " It is noon. "});
         assert_eq!(answer_text(&ok).unwrap(), ("It is noon.".into(), true));
+        let echoed = json!({"is_error": false, "stop_reason": "end_turn", "result": "Assistant: It is noon."});
+        assert_eq!(answer_text(&echoed).unwrap(), ("It is noon.".into(), true));
         let refusal = json!({"is_error": false, "stop_reason": "refusal", "result": ""});
         assert_eq!(answer_text(&refusal).unwrap(), ("Sorry, I can't help with that.".into(), false));
         assert!(answer_text(&json!({"is_error": true, "result": "Not logged in"})).is_err());
