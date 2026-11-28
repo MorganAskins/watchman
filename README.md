@@ -50,3 +50,43 @@ server keeps the audio at home; only text reaches the LLM.
 ## Not in scope (yet)
 
 Multiple users, a phone UI, wake word ("hey computer"), history browsing.
+
+## Ping test (step 0)
+
+Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
+
+1. **Start the server** on the server (tailnet IP `100.64.0.1`):
+   ```sh
+   cargo build --release
+   setsid nohup ./target/release/watchman > /tmp/watchman.log 2>&1 < /dev/null &
+   curl http://100.64.0.1:8080/ping   # → pong
+   ```
+   Listen address: `WATCHMAN_ADDR` (default `0.0.0.0:8080`).
+   Stop: `pkill -x watchman`.
+2. **Build the app** (needs the Android SDK in `~/Android/Sdk` and a JDK with
+   `javac`, e.g. `/usr/lib/jvm/java-27-openjdk`):
+   ```sh
+   cd watch
+   echo "sdk.dir=$HOME/Android/Sdk" > local.properties
+   JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew assembleDebug
+   # other server: ./gradlew assembleDebug -PserverUrl=http://host:port
+   # (a different host also needs app/src/main/res/xml/network_security_config.xml)
+   ```
+   APK: `watch/app/build/outputs/apk/debug/app-debug.apk`.
+3. **Enable debugging on the watch:** Settings → About watch → Software
+   information → tap *Software version* 7 times (Developer options appear).
+   Settings → Developer options → turn on *ADB debugging* and *Wireless
+   debugging*. The watch must be on the same Wi-Fi as the server for this step.
+4. **Pair and connect:** in Wireless debugging, tap *Pair new device*; note the
+   IP, pairing port and code. Then, using the IP and port shown on the Wireless
+   debugging screen (not the pairing port):
+   ```sh
+   adb pair <watch-ip>:<pair-port>      # enter the pairing code
+   adb connect <watch-ip>:<port>
+   adb install -r watch/app/build/outputs/apk/debug/app-debug.apk
+   ```
+5. **Test** — open *Ping* on the watch, tap the button, write down exactly what
+   the screen shows (`200: pong`, or the error text):
+   - (a) Watch Wi-Fi **off**, connected to the phone over Bluetooth (phone on
+     the tailnet): result: ______
+   - (b) Watch on Wi-Fi only, Bluetooth **off**: result: ______
