@@ -161,15 +161,18 @@ class TalkViewModel : ViewModel() {
         if (job?.isActive == true || recorder != null) return
         pingResult = Triple(true, "…", "")
         job = viewModelScope.launch {
-            pingResult = withContext(Dispatchers.IO) { pingServer(context) }
-            Log.i(TAG, "ping: ${pingResult?.second}")
+            val r = withContext(Dispatchers.IO) { pingServer(context) }
+            pingResult = r
+            val (_, status, detail) = r
+            Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
         }
     }
 
     fun micDenied() = show(Phase.Error, "no mic permission")
 
-    fun startRecording(context: Context) {
-        if (job?.isActive == true || recorder != null) return
+    // True only if the mic is now recording.
+    fun startRecording(context: Context): Boolean {
+        if (job?.isActive == true || recorder != null) return false
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
             else @Suppress("DEPRECATION") MediaRecorder()
         try {
@@ -185,12 +188,13 @@ class TalkViewModel : ViewModel() {
         } catch (e: Exception) {
             r.release()
             show(Phase.Error, "mic error", e.toString())
-            return
+            return false
         }
         recorder = r
         transcript = ""
         show(Phase.Recording(SystemClock.elapsedRealtime()), "recording")
         limit = viewModelScope.launch { delay(MAX_RECORDING_MS); stopAndSend(context) }
+        return true
     }
 
     fun stopAndSend(context: Context) {
@@ -213,7 +217,7 @@ class TalkViewModel : ViewModel() {
             val (audio, heard, answer) = reply.getOrThrow()
             val file = File(context.cacheDir, "reply.wav")
             withContext(Dispatchers.IO) { file.writeBytes(audio) }
-            transcript = "“$heard”"
+            transcript = if (heard.isBlank()) "" else "“$heard”"
             show(Phase.Playing, "playing", answer)
             play(file)
             show(Phase.Done, "done · $route", answer)
@@ -283,7 +287,7 @@ fun TalkScreen(vm: TalkViewModel) {
             TransformingLazyColumn(state = listState, contentPadding = contentPadding) {
                 item {
                     // Hold to record, release to send. A Box, since Button's click handling swallows press/release.
-                    TalkButton(phase, Modifier.transformedHeight(this, spec), Modifier.pointerInput(Unit) {
+                    TalkButton(phase, Modifier, Modifier.pointerInput(Unit) {
                         awaitEachGesture {
                             awaitFirstDown()
                             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -292,8 +296,8 @@ fun TalkScreen(vm: TalkViewModel) {
                                 askMic.launch(Manifest.permission.RECORD_AUDIO)
                                 return@awaitEachGesture
                             }
-                            haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                            vm.startRecording(context)
+                            val started = vm.startRecording(context)
+                            if (started) haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
                             try {
                                 // Consume moves so the scrolling list can't take over the hold.
                                 do {
@@ -302,7 +306,7 @@ fun TalkScreen(vm: TalkViewModel) {
                                 } while (event.changes.any { it.pressed })
                             } finally {
                                 vm.stopAndSend(context) // also on cancel (e.g. recreation), so the mic is freed
-                                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                if (started) haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                             }
                         }
                     })
@@ -439,7 +443,7 @@ private fun errorDetail(url: String, e: Throwable) = "$url\n$e" + (e.cause?.let 
 // ok, status, detail
 private fun pingServer(context: Context): Triple<Boolean, String, String> {
     val (route, url, result) = routed(context, "/ping", ::get)
-    return result.fold({ Triple(true, "$it · $route", url) }, { Triple(false, "${errorStatus(it)} · $route", errorDetail(url, it)) })
+    return result.fold({ Triple(it.substringBefore(' ').toIntOrNull() in 200..299, "$it · $route", url) }, { Triple(false, "${errorStatus(it)} · $route", errorDetail(url, it)) })
 }
 
 private fun get(network: Network, url: String): String {

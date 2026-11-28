@@ -85,10 +85,10 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    adb connect <watch-ip>:<port>
    adb install -r watch/app/build/outputs/apk/debug/app-debug.apk
    ```
-5. **Test** — open *Watchman* (formerly *Ping*) on the watch, tap *Ping*. The top line is a
-   short status plus the route used (`200 pong · wifi`, `200 pong · bluetooth`,
+5. **Test** — open *Watchman* (formerly *Ping*) on the watch, scroll down and tap
+   *Ping*. Under it is a short status plus the route used (`200 pong · wifi`, `200 pong · bluetooth`,
    `timeout · …`, `no Bluetooth link · bluetooth`, or an error class); the URL
-   and full error scroll below it.
+   and full error follow below it.
 
    Results (first build, which used the default network):
    - (a) Watch Wi-Fi **off**, connected to the phone over Bluetooth (phone on
@@ -125,9 +125,10 @@ Question: can the watch record a clip, send it, and play a reply?
 - **App:** build and install as in step 0, open *Watchman*. Hold the circle to
   record (first press asks for the microphone), release to send. The reply
   plays back. Same routes as ping (Wi-Fi → `homeUrl`, else Bluetooth →
-  `serverUrl`). Status line: `recording`, `sending`, `playing`, `done · wifi`,
-  or the error and route (`timeout · bluetooth`, `413 · wifi`, `too short`,
-  `mic error`). Each status is logged under tag `watchman`:
+  `serverUrl`). The talk button shows the state (seconds while recording,
+  *Sending*, *Playing*). Errors show in red under it with the route
+  (`timeout · bluetooth`, `413 · wifi`, `too short`, `mic error`); the
+  transcript and answer appear below it, ending with `done · wifi`. Each status is logged under tag `watchman`:
   `adb logcat -s watchman`.
 - **Open with a double press of Home:** on the watch, Settings → Advanced
   features → Customize keys → Double press → choose *Watchman*. Not yet
