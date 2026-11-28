@@ -62,7 +62,7 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    curl http://100.64.0.1:8080/ping   # → pong
    ```
    Listen address: `WATCHMAN_ADDR` (default `0.0.0.0:8080`).
-   Stop: `pkill -f target/release/watchman`.
+   Stop: `pkill -x watchman`.
 2. **Build the app** (needs the Android SDK in `~/Android/Sdk` and a JDK with
    `javac`, e.g. `/usr/lib/jvm/java-27-openjdk`):
    ```sh

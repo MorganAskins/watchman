@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,14 +36,14 @@ class MainActivity : ComponentActivity() {
 
 @androidx.compose.runtime.Composable
 fun PingScreen() {
-    var result by remember { mutableStateOf(BuildConfig.SERVER_URL) }
+    var result by rememberSaveable { mutableStateOf(BuildConfig.SERVER_URL) }
     val scope = rememberCoroutineScope()
     Column(
-        Modifier.fillMaxSize().padding(16.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Button(onClick = {
+        Button(enabled = result != "…", onClick = {
             result = "…"
             scope.launch { result = withContext(Dispatchers.IO) { ping() } }
         }) { Text("Ping") }
@@ -60,5 +62,5 @@ fun ping(): String = try {
         conn.disconnect()
     }
 } catch (e: Exception) {
-    e.toString()
+    e.toString() + (e.cause?.let { "\ncause: $it" } ?: "")
 }

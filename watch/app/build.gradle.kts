@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -6,6 +8,10 @@ plugins {
 // Override with ./gradlew assembleDebug -PserverUrl=http://host:port
 // (a different host also needs res/xml/network_security_config.xml updated).
 val serverUrl = providers.gradleProperty("serverUrl").getOrElse("http://100.64.0.1:8080")
+// Fail the build instead of a runtime CLEARTEXT error: http is allowlisted for this host only.
+require(serverUrl.startsWith("https://") || URI(serverUrl).host == "100.64.0.1") {
+    "http serverUrl host must be in res/xml/network_security_config.xml (and here)"
+}
 
 android {
     namespace = "watchman.ping"
