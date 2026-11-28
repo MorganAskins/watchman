@@ -85,8 +85,19 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    adb connect <watch-ip>:<port>
    adb install -r watch/app/build/outputs/apk/debug/app-debug.apk
    ```
-5. **Test** — open *Ping* on the watch, tap the button, write down exactly what
-   the screen shows (`200: pong`, or the error text):
+5. **Test** — open *Ping* on the watch, tap the button. The top line is a
+   short status (`200 pong`, `timeout`, `no Bluetooth link`, or an error class);
+   the URL and full error scroll below it.
+
+   Results (first build, which used the default network):
    - (a) Watch Wi-Fi **off**, connected to the phone over Bluetooth (phone on
-     the tailnet): result: ______
-   - (b) Watch on Wi-Fi only, Bluetooth **off**: result: ______
+     the tailnet): `200: pong`.
+   - (b) Watch Wi-Fi **on**: times out. Wi-Fi is the default network and the
+     watch has no Tailscale, so it can't reach `100.64.0.1`.
+
+   **Bluetooth note:** the watch reaches the tailnet only through the phone's
+   Bluetooth companion proxy. The app now requests a `TRANSPORT_BLUETOOTH`
+   network (`ConnectivityManager.requestNetwork`) and sends the call over it,
+   so Wi-Fi can stay on (adb needs it). With no Bluetooth link it shows
+   `no Bluetooth link` after about 10 s, and Wi-Fi-only can no longer work.
+   Expected with Wi-Fi on: `200 pong` (not yet confirmed on the watch, see TODO.md).

@@ -3,9 +3,13 @@
 ## 0. Ping: can the watch reach the server at all?
 - [x] Server: `GET /ping` → `pong` on the tailnet name (Rust stub, or `python -m http.server` for a first look)
 - [x] Set up Android tooling on this machine (Android Studio or SDK + adb)
-- [ ] Watch: Developer options → Wireless debugging; connect with `adb`
+- [x] Watch: Developer options → Wireless debugging; connect with `adb`
 - [x] Watch app: one button → GET /ping → show the result or the error
-- [ ] Try it on Bluetooth (via phone) and on Wi-Fi only; note which works
+- [x] Try it on Bluetooth (via phone) and on Wi-Fi only; note which works
+  - Bluetooth via phone (watch Wi-Fi off): `200: pong`
+  - Watch Wi-Fi on: times out (Wi-Fi is the default network; no Tailscale on the watch)
+- [x] App pins the request to the Bluetooth network, so it works with Wi-Fi on
+- [ ] Confirm on the watch: with Wi-Fi on, the Bluetooth build shows `200 pong` (watch was off the network when tried on 2026-11-28)
 
 ## 1. Spike: a watch app that talks
 - [ ] Record a clip on button press, play it back
