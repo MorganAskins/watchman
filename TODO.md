@@ -15,8 +15,8 @@
 - [ ] Confirm on the watch: Wi-Fi off shows `200 pong · bluetooth` (owner turns Wi-Fi off)
 
 ## 1. Spike: a watch app that talks
-- [ ] Record a clip on button press, play it back
-- [ ] Upload the clip to a dummy server and play a clip it returns
+- [x] Record a clip on button press, play it back
+- [x] Upload the clip to a dummy server and play a clip it returns
 - [ ] Map double press of Home to open the app
 - [ ] Receive an FCM push on the watch and play a clip from it
 
