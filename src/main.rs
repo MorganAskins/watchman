@@ -59,13 +59,20 @@ async fn talk(State(s): State<AppState>, body: Bytes) -> Response {
         return (StatusCode::INTERNAL_SERVER_ERROR, "could not save clip").into_response();
     }
     println!("talk: saved {} ({} bytes)", clip.display(), body.len());
-    prune(&dir, KEEP_CLIPS);
-    let (wav, reply) = (dir.join(format!("clip-{nanos}.wav")), dir.join(format!("reply-{nanos}.wav")));
-    let res = answer(&s, &clip, &wav, &reply).await;
-    for tmp in [&wav, &reply] {
-        let _ = tokio::fs::remove_file(tmp).await;
+    let tmp = TempFiles([dir.join(format!("clip-{nanos}.wav")), dir.join(format!("reply-{nanos}.wav"))]);
+    tokio::task::spawn_blocking(move || prune(&dir, KEEP_CLIPS));
+    answer(&s, &clip, &tmp.0[0], &tmp.0[1]).await
+}
+
+// Deleted on drop, so they go even when the client hangs up mid-request and the handler is dropped.
+struct TempFiles([PathBuf; 2]);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    res
 }
 
 async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response {
@@ -174,6 +181,16 @@ mod tests {
         assert_eq!(res.status(), 400);
         let res = app().oneshot(talk_req(vec![0; TALK_LIMIT + 1])).await.unwrap();
         assert_eq!(res.status(), 413);
+    }
+
+    #[tokio::test]
+    async fn talk_reports_failed_stage() {
+        let res = app().oneshot(talk_req(b"not audio".to_vec())).await.unwrap();
+        assert_eq!(res.status(), 500);
+        assert!(res.headers()["server-timing"].to_str().unwrap().starts_with("convert;dur="));
+        assert!(res.headers().get("x-transcript").is_none());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert!(body.starts_with(b"convert failed: ffmpeg"), "{body:?}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Claude via the Messages API over plain HTTP (there is no official Rust SDK).
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use tokio::sync::Mutex;
 
 const MODEL: &str = "claude-opus-5-5";
 const SYSTEM: &str = "You are a voice assistant on a smartwatch; answer in one or two short spoken sentences.";
@@ -10,13 +10,17 @@ const KEEP_TURNS: usize = 6;
 /// The last few (question, answer) pairs, so follow-ups work. In memory: lost on restart.
 // Only text is kept, no thinking blocks: dropping old turns from the front would invalidate
 // replayed thinking blocks (the API binds them to the exact earlier history).
+// The lock is held for the whole Claude call, so overlapping requests take turns and each sees the other.
 #[derive(Default)]
-pub struct Conversation(Mutex<VecDeque<(String, String)>>);
+pub struct Conversation(Mutex<Turns>);
 
-impl Conversation {
+#[derive(Default)]
+struct Turns(VecDeque<(String, String)>);
+
+impl Turns {
     fn messages(&self, question: &str) -> Vec<Value> {
-        let turns = self.0.lock().unwrap();
-        let mut msgs: Vec<Value> = turns
+        let mut msgs: Vec<Value> = self
+            .0
             .iter()
             .flat_map(|(q, a)| [json!({"role": "user", "content": q}), json!({"role": "assistant", "content": a})])
             .collect();
@@ -24,11 +28,10 @@ impl Conversation {
         msgs
     }
 
-    fn remember(&self, question: &str, answer: &str) {
-        let mut turns = self.0.lock().unwrap();
-        turns.push_back((question.into(), answer.into()));
-        while turns.len() > KEEP_TURNS {
-            turns.pop_front();
+    fn remember(&mut self, question: &str, answer: &str) {
+        self.0.push_back((question.into(), answer.into()));
+        while self.0.len() > KEEP_TURNS {
+            self.0.pop_front();
         }
     }
 }
@@ -39,13 +42,14 @@ pub async fn ask(http: &reqwest::Client, convo: &Conversation, question: &str) -
         .ok()
         .filter(|k| !k.is_empty())
         .ok_or("ANTHROPIC_API_KEY is not set on the server")?;
+    let mut turns = convo.0.lock().await;
     let body = json!({
         "model": MODEL,
-        "max_tokens": 2048,
+        "max_tokens": 16000,
         "system": SYSTEM,
         "output_config": {"effort": "low"}, // short spoken answers; low keeps latency down
         "fallbacks": "default",              // a safety decline is retried on Anthropic's recommended model
-        "messages": convo.messages(question),
+        "messages": turns.messages(question),
     });
     let res = http
         .post("https://api.anthropic.com/v1/messages")
@@ -62,14 +66,16 @@ pub async fn ask(http: &reqwest::Client, convo: &Conversation, question: &str) -
         return Err(format!("claude {status}: {}", reply["error"]["message"].as_str().unwrap_or("?")));
     }
     let answer = answer_text(&reply)?;
-    convo.remember(question, &answer);
+    turns.remember(question, &answer);
     Ok(answer)
 }
 
 // The text blocks of a reply (thinking blocks are skipped), or a spoken apology on a refusal.
 fn answer_text(reply: &Value) -> Result<String, String> {
-    if reply["stop_reason"] == "refusal" {
-        return Ok("Sorry, I can't help with that.".into());
+    match reply["stop_reason"].as_str() {
+        Some("refusal") => return Ok("Sorry, I can't help with that.".into()),
+        Some("max_tokens") => return Err("claude: answer cut off at max_tokens".into()),
+        _ => {}
     }
     let text = reply["content"]
         .as_array()
@@ -91,7 +97,7 @@ mod tests {
 
     #[test]
     fn conversation_keeps_last_turns_in_order() {
-        let c = Conversation::default();
+        let mut c = Turns::default();
         for i in 0..KEEP_TURNS + 2 {
             c.remember(&format!("q{i}"), &format!("a{i}"));
         }
@@ -109,6 +115,8 @@ mod tests {
             {"type": "text", "text": "It is "}, {"type": "text", "text": "noon. "}]});
         assert_eq!(answer_text(&reply).unwrap(), "It is noon.");
         assert_eq!(answer_text(&json!({"stop_reason": "refusal", "content": []})).unwrap(), "Sorry, I can't help with that.");
-        assert!(answer_text(&json!({"stop_reason": "max_tokens", "content": []})).is_err());
+        assert!(answer_text(&json!({"stop_reason": "end_turn", "content": []})).is_err());
+        let cut = json!({"stop_reason": "max_tokens", "content": [{"type": "text", "text": "It is"}]});
+        assert!(answer_text(&cut).is_err());
     }
 }

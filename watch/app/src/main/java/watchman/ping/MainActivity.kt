@@ -281,7 +281,9 @@ private fun post(network: Network, url: String, clip: ByteArray): Pair<ByteArray
         conn.setFixedLengthStreamingMode(clip.size)
         conn.outputStream.use { it.write(clip) }
         if (conn.responseCode !in 200..299) {
-            throw HttpError(conn.responseCode, conn.errorStream?.bufferedReader()?.readText().orEmpty().trim())
+            // The server's reason is one short line; cap anything else (e.g. a proxy's HTML page).
+            val reason = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300)
+            throw HttpError(conn.responseCode, reason)
         }
         // The server percent-encodes both texts (headers are ASCII only).
         fun header(name: String) = URLDecoder.decode(conn.getHeaderField(name).orEmpty(), "UTF-8")
