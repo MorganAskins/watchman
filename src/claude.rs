@@ -82,6 +82,14 @@ fn spawn() -> Result<Session, String> {
     Ok(Session { child, stdin, stdout, turns: 0 })
 }
 
+/// Starts the process ahead of the first question (a failure is retried on that question).
+pub async fn warm(convo: std::sync::Arc<Conversation>) {
+    let mut slot = convo.0.lock().await;
+    if slot.is_none() {
+        *slot = spawn().inspect_err(|e| eprintln!("talk: starting {e}")).ok();
+    }
+}
+
 /// Asks Claude and returns the spoken answer. The 30 s include waiting for an earlier turn to finish.
 pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String> {
     tokio::time::timeout(TIMEOUT, ask_now(convo, question))
@@ -200,7 +208,7 @@ mod live {
     #[ignore]
     async fn live_linear() {
         let c = Conversation::default();
-        for q in ["What's the status of BEE-279?", "And who is it assigned to?"] {
+        for q in ["What is the capital of Sweden?", "What's the status of BEE-279?", "And who is it assigned to?", "What's assigned to me in Linear?", "Close BEE-279."] {
             let t = std::time::Instant::now();
             println!("{q} -> {:?} ({:?})", ask(&c, q).await, t.elapsed());
         }

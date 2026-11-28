@@ -27,7 +27,11 @@ struct AppState {
 }
 
 fn app() -> Router {
-    let state = AppState { convo: Default::default() };
+    app_with(Default::default())
+}
+
+fn app_with(convo: Arc<claude::Conversation>) -> Router {
+    let state = AppState { convo };
     Router::new()
         .route("/ping", get(|| async { "pong" }))
         // Over-limit bodies get 413 from the Bytes extractor.
@@ -166,7 +170,9 @@ async fn main() {
     let addr = std::env::var("WATCHMAN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind WATCHMAN_ADDR");
     println!("listening on {addr}");
-    axum::serve(listener, app()).await.expect("server error");
+    let convo: Arc<claude::Conversation> = Default::default();
+    tokio::spawn(claude::warm(convo.clone())); // CLI and MCP start-up before the first question
+    axum::serve(listener, app_with(convo)).await.expect("server error");
 }
 
 #[cfg(test)]

@@ -187,8 +187,8 @@ whisper-cli peak memory: ~281 MB (base.en); Piper ~190 MB.
 Spoken questions can look things up in Linear ("what's the status of BEE-279?",
 "what's assigned to me?"). Nothing can be changed.
 
-- **One long-lived Claude process** (`src/claude.rs`), started on the first
-  question instead of one `claude -p` per question, so CLI and MCP start-up are
+- **One long-lived Claude process** (`src/claude.rs`), started when the server starts
+  instead of one `claude -p` per question, so CLI and MCP start-up are
   paid once: `claude -p --model haiku --input-format stream-json
   --output-format stream-json --verbose`. Each question is one JSON user
   message on its stdin; the answer is the `result` event on its stdout.
@@ -209,4 +209,8 @@ Spoken questions can look things up in Linear ("what's the status of BEE-279?",
   me"), it queries both.
 - Live check (real CLI and Linear): `cargo test live_linear -- --ignored --nocapture`.
 
-**Latency on the server with the long-lived process:** _TBD (owner to measure)_
+**Latency on the server** (`POST /talk`, Piper-recorded clips, warm process; Claude stage / total):
+no tool ("capital of Sweden?") 0.63 s / 2.0 s (was ~1.9 s for `claude -p` per call);
+follow-up from memory 0.62 s / 2.1 s; one Linear lookup ("status of BEE-279?")
+1.8 s / 3.7 s; both accounts ("assigned to me?") 2.9 s / 5.2 s. Speech-to-text is
+a steady ~1 s; text-to-speech grows with the answer (0.4–1.3 s).

@@ -35,7 +35,7 @@
 
 ## 3. Services as tools
 - [x] Linear, read-only: one long-lived `claude` stream-json process with only `linear_gql_read` from the `wrappers` MCP server
-- [ ] Measure latency with the long-lived process; fill in README (owner)
+- [x] Measure latency with the long-lived process (README)
 - [ ] Confirm on the watch: "what's the status of BEE-279?" and a follow-up (owner)
 - [ ] First tool: armada (ask status, give a command)
 - [ ] Tool registry: add a service without touching the core
