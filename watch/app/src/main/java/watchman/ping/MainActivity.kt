@@ -49,6 +49,7 @@ import androidx.wear.compose.material3.Text
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -57,6 +58,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLDecoder
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -65,6 +67,7 @@ import kotlin.coroutines.resumeWithException
 
 private const val TAG = "watchman"
 private const val CLIP_TYPE = "audio/mp4"
+private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30 s
 
 class MainActivity : ComponentActivity() {
     private val vm: TalkViewModel by viewModels()
@@ -81,6 +84,7 @@ class TalkViewModel : ViewModel() {
         private set
     private var job: Job? = null
     private var recorder: MediaRecorder? = null
+    private var limit: Job? = null
 
     private fun show(status: String, detail: String = "") {
         result = status to detail
@@ -119,11 +123,13 @@ class TalkViewModel : ViewModel() {
         }
         recorder = r
         show("recording")
+        limit = viewModelScope.launch { delay(MAX_RECORDING_MS); stopAndSend(context) }
     }
 
     fun stopAndSend(context: Context) {
         val r = recorder ?: return
         recorder = null
+        limit?.cancel()
         val ok = try { r.stop(); true } catch (e: RuntimeException) { false } // throws if nothing was recorded
         r.release()
         if (!ok) return show("too short")
@@ -131,17 +137,18 @@ class TalkViewModel : ViewModel() {
         job = viewModelScope.launch { talk(context) }
     }
 
-    // Uploads the recorded clip over the routed network, then plays the reply.
+    // Uploads the recorded clip over the routed network, then plays the reply with its text on screen.
     private suspend fun talk(context: Context) {
         val (route, url, reply) = withContext(Dispatchers.IO) {
             routed(context, "/talk") { network, url -> post(network, url, clipFile(context).readBytes()) }
         }
         try {
-            val file = File(context.cacheDir, "reply.m4a")
-            withContext(Dispatchers.IO) { file.writeBytes(reply.getOrThrow()) }
-            show("playing", url)
+            val (audio, text) = reply.getOrThrow()
+            val file = File(context.cacheDir, "reply.wav")
+            withContext(Dispatchers.IO) { file.writeBytes(audio) }
+            show("playing", text)
             play(file)
-            show("done · $route", url)
+            show("done · $route", text)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             show("${errorStatus(e)} · $route", errorDetail(url, e))
@@ -221,7 +228,7 @@ fun TalkScreen(vm: TalkViewModel) {
 
 private class NoBluetoothLink : Exception("no Bluetooth network within 10s; is the phone connected?")
 
-private class HttpError(val code: Int) : IOException("HTTP $code")
+private class HttpError(val code: Int, body: String) : IOException("HTTP $code $body")
 
 // Picks the route and runs block on it: route name, full URL, and the result or failure.
 // On Wi-Fi, call the LAN address over Wi-Fi: the Bluetooth proxy connects but never answers then.
@@ -262,19 +269,24 @@ private fun get(network: Network, url: String): String {
     }
 }
 
-// POSTs the clip; returns the reply bytes, or throws HttpError on a non-2xx status.
-private fun post(network: Network, url: String, clip: ByteArray): ByteArray {
+// POSTs the clip; returns the reply audio and "transcript\n\nanswer", or throws HttpError on a non-2xx status.
+private fun post(network: Network, url: String, clip: ByteArray): Pair<ByteArray, String> {
     val conn = network.openConnection(URL(url)) as HttpURLConnection
     conn.connectTimeout = 10_000
-    conn.readTimeout = 30_000
+    conn.readTimeout = 60_000 // speech-to-text, Claude and text-to-speech all run before the first byte
     try {
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", CLIP_TYPE)
         conn.setFixedLengthStreamingMode(clip.size)
         conn.outputStream.use { it.write(clip) }
-        if (conn.responseCode !in 200..299) throw HttpError(conn.responseCode)
-        return conn.inputStream.use { it.readBytes() }
+        if (conn.responseCode !in 200..299) {
+            throw HttpError(conn.responseCode, conn.errorStream?.bufferedReader()?.readText().orEmpty().trim())
+        }
+        // The server percent-encodes both texts (headers are ASCII only).
+        fun header(name: String) = URLDecoder.decode(conn.getHeaderField(name).orEmpty(), "UTF-8")
+        val text = "\u201c${header("X-Transcript")}\u201d\n\n${header("X-Answer")}"
+        return conn.inputStream.use { it.readBytes() } to text
     } finally {
         conn.disconnect()
     }
