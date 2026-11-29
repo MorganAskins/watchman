@@ -472,7 +472,10 @@ private class HttpError(val code: Int, body: String, val text: String = "") : IO
 // Otherwise force the phone's Bluetooth proxy, the only path to the tailnet host.
 private fun <T> routed(context: Context, path: String, block: (Network, String) -> T): Triple<String, String, Result<T>> {
     val cm = context.getSystemService(ConnectivityManager::class.java)
-    val wifi = cm.activeNetwork?.takeIf {
+    // Any connected Wi-Fi, not only the default: with the phone near, Wear keeps the Bluetooth proxy as the
+    // default network while Wi-Fi is also up, and the tailnet route through the phone may be down.
+    @Suppress("DEPRECATION")
+    val wifi = cm.allNetworks.firstOrNull {
         cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }
     val (route, url) = if (wifi != null) "wifi" to BuildConfig.HOME_URL + path else "bluetooth" to BuildConfig.SERVER_URL + path

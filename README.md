@@ -102,7 +102,7 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
      watch has no Tailscale, so it can't reach `100.64.0.1`.
 
    **Routes:** the app picks one by the watch's active network.
-   - **Wi-Fi** (active network has `TRANSPORT_WIFI`): calls the home-LAN URL
+   - **Wi-Fi** (any connected network has `TRANSPORT_WIFI`, default or not): calls the home-LAN URL
      (`homeUrl`, default `http://192.168.1.10:8080`) bound to that Wi-Fi
      network. Needed because with Wi-Fi on, the Bluetooth proxy route opens a
      connection but never returns data (read timeout).
