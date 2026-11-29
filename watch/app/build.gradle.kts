@@ -44,4 +44,5 @@ dependencies {
     implementation("androidx.wear.compose:compose-material3:1.7.2")
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
+    implementation("com.google.android.gms:play-services-wearable:20.0.1")
 }

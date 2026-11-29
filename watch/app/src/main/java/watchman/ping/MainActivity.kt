@@ -169,9 +169,11 @@ class MainActivity : ComponentActivity() {
     // Every time the app comes forward, not only on a fresh onCreate: reopening a live activity skips onCreate.
     override fun onStart() {
         super.onStart()
-        FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
-            if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
-            else Log.w(TAG, "fcm token: ${t.exception}")
+        syncSettings(applicationContext) { // first: registration goes to the URL the phone set
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
+                if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
+                else Log.w(TAG, "fcm token: ${t.exception}")
+            }
         }
     }
 
@@ -419,7 +421,7 @@ fun TalkScreen(vm: TalkViewModel) {
                         textAlign = TextAlign.Center, style = type.labelMedium)
                 }
                 item {
-                    Text(ping?.third?.takeIf { it.isNotEmpty() } ?: "${BuildConfig.SERVER_URL}\n${BuildConfig.HOME_URL}",
+                    Text(ping?.third?.takeIf { it.isNotEmpty() } ?: "${serverUrl(context)}\n${homeUrl(context)}",
                         edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center, style = type.bodyExtraSmall)
                 }
             }
@@ -510,9 +512,19 @@ private fun <T> routed(context: Context, path: String, block: (Network, String) 
     val wifi = cm.allNetworks.firstOrNull {
         cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }
-    val (route, url) = if (wifi != null) "wifi" to BuildConfig.HOME_URL + path else "bluetooth" to BuildConfig.SERVER_URL + path
+    val (route, url) = if (wifi != null) "wifi" to homeUrl(context) + path else "bluetooth" to serverUrl(context) + path
+    token = watchToken(context)
     val result = runCatching { if (wifi != null) block(wifi, url) else viaBluetooth(cm) { block(it, url) } }
     return Triple(route, url, result)
+}
+
+// Sent as a bearer on every request when the phone set one (the server doesn't check it yet: TODO step 5).
+@Volatile private var token = ""
+
+private fun open(network: Network, url: String): HttpURLConnection {
+    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    if (token.isNotEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
+    return conn
 }
 
 private fun errorStatus(e: Throwable) = when (e) {
@@ -531,7 +543,7 @@ private fun pingServer(context: Context): Triple<Boolean, String, String> {
 }
 
 private fun get(network: Network, url: String): String {
-    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    val conn = open(network, url)
     conn.connectTimeout = 10_000
     conn.readTimeout = 10_000
     try {
@@ -545,7 +557,7 @@ private fun get(network: Network, url: String): String {
 // POSTs body; runs read on a 2xx response, else throws HttpError.
 private fun <T> post(network: Network, url: String, type: String, body: ByteArray, readMs: Int,
                      read: HttpURLConnection.() -> T): T {
-    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    val conn = open(network, url)
     conn.connectTimeout = 10_000
     conn.readTimeout = readMs
     try {
@@ -572,7 +584,7 @@ private fun HttpURLConnection.text(name: String) = URLDecoder.decode(getHeaderFi
 
 // GETs a pushed message: WAV, no transcript, and the text from X-Text.
 private fun getMessage(network: Network, url: String): Triple<ByteArray, String, String> {
-    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    val conn = open(network, url)
     conn.connectTimeout = 10_000
     conn.readTimeout = 30_000 // Piper runs before the first byte
     try {
