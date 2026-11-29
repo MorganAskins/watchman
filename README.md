@@ -46,6 +46,8 @@ by voice.
 - `GET /message/{id}`: a pushed message as speech (WAV), its text in `X-Text` (percent-encoded); 404 unknown id.
   Speech made once: pre-warmed right after the push, then cached with the message
 - `POST /device`: the watch registers its push token, `{ "token" }` (unauthenticated for now)
+- `GET /config` / `PUT /config` (bearer `WATCHMAN_ADMIN_TOKEN`): runtime settings, see *Companion phone app*
+- `GET /status` (bearer `WATCHMAN_ADMIN_TOKEN`): `{ version, uptime_s, last_talk: { ago_s, timing } | null }`
 
 watchman runs on my always-on server and is reachable only on my Tailscale
 network. Services and the watch also authenticate with bearer tokens.
@@ -57,7 +59,7 @@ only the transcript text reaches the LLM (Claude, through the signed-in Claude C
 
 ## Not in scope (yet)
 
-Multiple users, a phone UI, wake word ("hey computer"), history browsing.
+Multiple users, wake word ("hey computer"), history browsing.
 
 ## Ping test (step 0)
 
@@ -245,3 +247,51 @@ A service sends text; the watch buzzes, and a tap plays it.
   fetched over the tailnet. Messages are kept in memory (last 50) and lost on restart.
 - **Build:** `watch/app/google-services.json` (from the Firebase console) is needed to build
   the watch app and is gitignored.
+
+## Companion phone app (first slice)
+
+A phone app (`watch/phone`, Kotlin + Compose, same palette) configures the server and the watch.
+Four tabs:
+
+- **Server:** tailnet URL, home-LAN URL and the admin token. The phone tries the tailnet URL
+  first (it runs Tailscale), then the home-LAN URL. *Save and test* calls `/status`.
+- **Status:** `/ping` (with the phone's round trip), server version, uptime and the stage times
+  of the last `/talk`.
+- **Settings:** edits `/config`: model (haiku, sonnet, opus), conversation memory (1–20 answers),
+  Piper voice (a file `$WATCHMAN_MODELS/<voice>.onnx` must exist) and Linear lookups on or off.
+  Changes apply from the next question; a new model or Linear setting replaces the Claude process
+  (and forgets the conversation).
+- **Watch:** the tailnet URL, home-LAN URL and token the watch uses, sent over the Wearable Data
+  Layer. The watch reads them each time Watchman comes forward (not while it is open) and keeps
+  them while the phone is away; blank or never sent → the build's defaults (`-PserverUrl`,
+  `-PhomeUrl`). The watch sends the token as a bearer; the server does not check it yet (step 5).
+  An http host other than the two defaults also needs `network_security_config.xml` in both apps.
+
+**Server:** set `WATCHMAN_ADMIN_TOKEN` (unset → `/config` and `/status` answer 401). The config is
+saved owner-only as `$WATCHMAN_DATA/config.json`; a missing or broken file means the defaults
+(haiku, 6 answers, `en_US-lessac-medium`, Linear on). `PUT /config` takes any subset of
+`{ "model", "memory_turns", "voice", "linear" }`; an unknown key or bad value → 400 and nothing
+changes.
+```sh
+curl -sS -H "Authorization: Bearer $WATCHMAN_ADMIN_TOKEN" http://100.64.0.1:8080/config
+curl -sS -X PUT -H "Authorization: Bearer $WATCHMAN_ADMIN_TOKEN" -d '{"model":"sonnet"}' http://100.64.0.1:8080/config
+```
+
+**Build** both apps (as in step 0; `ANDROID_HOME` works instead of `local.properties`):
+```sh
+cd watch
+JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew assembleDebug
+./gradlew --stop
+```
+APKs: `watch/phone/build/outputs/apk/debug/phone-debug.apk` and the watch's as before. Both use
+applicationId `watchman.ping` and must be signed with the same key (the same machine's debug key)
+or the Data Layer won't connect them; reinstall the watch app from this build too.
+
+**Install on the phone:** Settings → About phone → Software information → tap *Build number* 7
+times; Settings → Developer options → *USB debugging* on. Plug in USB, accept the RSA prompt, then:
+```sh
+adb devices                       # phone and watch both listed? add -s <serial> below
+adb -s <phone-serial> install -r watch/phone/build/outputs/apk/debug/phone-debug.apk
+adb -s <watch-ip>:<port> install -r watch/app/build/outputs/apk/debug/app-debug.apk
+```
+
