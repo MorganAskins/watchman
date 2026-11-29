@@ -1,4 +1,5 @@
 mod claude;
+mod config;
 mod fcm;
 mod speech;
 
@@ -8,7 +9,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path as UrlPath, State},
     http::{HeaderMap, HeaderName, StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -30,11 +31,17 @@ const KEEP_MESSAGES: usize = 50;
 const TOKEN_MAX: usize = 1024; // FCM tokens are ~150-200 chars
 const FCM_TOKEN_FILE: &str = "fcm-token";
 
+type Shared<T> = Arc<tokio::sync::Mutex<T>>;
+
 #[derive(Clone)]
 struct AppState {
     convo: Arc<claude::Conversation>,
     dir: PathBuf,
     notify_token: Option<Arc<str>>,                              // WATCHMAN_NOTIFY_TOKEN
+    admin_token: Option<Arc<str>>,                               // WATCHMAN_ADMIN_TOKEN: /config, /status
+    config: Shared<config::Config>,                              // held across the file write in PUT /config
+    started: Instant,
+    last_talk: Shared<Option<(Instant, String)>>,                // when, Server-Timing of the last /talk
     fcm: Option<Arc<fcm::Fcm>>,                                  // None: WATCHMAN_FCM_SA unset
     messages: Arc<std::sync::Mutex<VecDeque<(String, Message)>>>, // (id, message), newest last
 }
@@ -48,10 +55,16 @@ fn app() -> Router {
 
 // Reads the environment once, so tests build AppState directly instead of racing on set_var.
 fn state(convo: Arc<claude::Conversation>) -> AppState {
+    let dir = data_dir();
+    let token = |name| std::env::var(name).ok().filter(|t| !t.is_empty()).map(Into::into);
     AppState {
         convo,
-        dir: data_dir(),
-        notify_token: std::env::var("WATCHMAN_NOTIFY_TOKEN").ok().filter(|t| !t.is_empty()).map(Into::into),
+        config: Arc::new(config::Config::load(&dir).into()),
+        dir,
+        notify_token: token("WATCHMAN_NOTIFY_TOKEN"),
+        admin_token: token("WATCHMAN_ADMIN_TOKEN"),
+        started: Instant::now(),
+        last_talk: Default::default(),
         fcm: std::env::var_os("WATCHMAN_FCM_SA").filter(|v| !v.is_empty()).map(|p| Arc::new(fcm::Fcm::new(p.into()))),
         messages: Default::default(),
     }
@@ -65,6 +78,8 @@ fn app_with(state: AppState) -> Router {
         .route("/device", post(device).layer(DefaultBodyLimit::max(JSON_LIMIT)))
         .route("/notify", post(notify).layer(DefaultBodyLimit::max(JSON_LIMIT)))
         .route("/message/{id}", get(message))
+        .route("/config", get(get_config).merge(put(put_config).layer(DefaultBodyLimit::max(JSON_LIMIT))))
+        .route("/status", get(status))
         .with_state(state)
 }
 
@@ -123,15 +138,19 @@ fn valid_token(t: &str) -> bool {
     !t.is_empty() && t.len() <= TOKEN_MAX && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
 }
 
-// Written beside, then renamed over: /notify never reads a half-written token.
-async fn save_token(dir: &Path, token: &str) -> std::io::Result<()> {
+// Owner-only, written beside, then renamed over: readers never see a half-written file.
+async fn save_file(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
     private_dir(dir).await?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let tmp = dir.join(format!("{FCM_TOKEN_FILE}.{nanos}"));
+    let tmp = dir.join(format!("{name}.{nanos}"));
     let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).await?;
-    f.write_all(token.as_bytes()).await?;
+    f.write_all(contents).await?;
     f.flush().await?; // tokio writes in the background; finish before the rename
-    tokio::fs::rename(&tmp, dir.join(FCM_TOKEN_FILE)).await
+    tokio::fs::rename(&tmp, dir.join(name)).await
+}
+
+async fn save_token(dir: &Path, token: &str) -> std::io::Result<()> {
+    save_file(dir, FCM_TOKEN_FILE, token.as_bytes()).await
 }
 
 // The watch's push token. No auth yet: the tailnet is the lock (bearer tokens: TODO step 5).
@@ -175,8 +194,9 @@ fn forget(s: &AppState, id: &str) {
     s.messages.lock().unwrap().retain(|(i, _)| i != id);
 }
 
-fn authorized(s: &AppState, headers: &HeaderMap) -> bool {
-    let Some(want) = &s.notify_token else { return false };
+// No token configured: everything is refused.
+fn authorized(want: &Option<Arc<str>>, headers: &HeaderMap) -> bool {
+    let Some(want) = want else { return false };
     let got = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     // Constant-time compare (length may leak).
     got.is_some_and(|g| g.len() == want.len() && g.bytes().zip(want.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0)
@@ -184,7 +204,7 @@ fn authorized(s: &AppState, headers: &HeaderMap) -> bool {
 
 // A service's message: stored here under a fresh id; the push carries only {type, id}, never text.
 async fn notify(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !authorized(&s, &headers) {
+    if !authorized(&s.notify_token, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let v: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -215,9 +235,9 @@ async fn notify(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
     }
     println!("notify: pushed a message ({} chars)", text.chars().count());
     // Piper runs now, so the tap plays at once; a fetch meanwhile waits for this same run.
-    let (dir, text) = (s.dir.clone(), text.to_string());
+    let (dir, text, voice) = (s.dir.clone(), text.to_string(), s.config.lock().await.voice.clone());
     tokio::spawn(async move {
-        if let Err(e) = wav.get_or_try_init(|| speak(&dir, &text)).await {
+        if let Err(e) = wav.get_or_try_init(|| speak(&dir, &text, &voice)).await {
             eprintln!("notify: tts warm-up failed: {e}");
         }
     });
@@ -227,7 +247,8 @@ async fn notify(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
 // The id is the capability. Kept until pruned (last 50), so a failed fetch can be retried; the WAV is made once.
 async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
     let Some((text, wav)) = recall(&s, &id) else { return (StatusCode::NOT_FOUND, "no such message").into_response() };
-    let audio = wav.get_or_try_init(|| speak(&s.dir, &text)).await;
+    let voice = s.config.lock().await.voice.clone();
+    let audio = wav.get_or_try_init(|| speak(&s.dir, &text, &voice)).await;
     let mut headers = vec![(HeaderName::from_static("x-text"), pct(&cap(&text, ANSWER_HEADER_CHARS)))];
     match audio {
         Ok(audio) => {
@@ -242,15 +263,16 @@ async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> Res
 }
 
 // Piper → WAV bytes, through a temp file deleted on drop.
-async fn speak(dir: &Path, text: &str) -> Result<Bytes, String> {
+async fn speak(dir: &Path, text: &str, voice: &str) -> Result<Bytes, String> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let tmp = TempFiles([dir.join(format!("message-{nanos}.wav"))]);
     private_dir(dir).await.map_err(|e| e.to_string())?;
-    speech::synthesize(text, &tmp.0[0]).await?;
+    speech::synthesize(text, voice, &tmp.0[0]).await?;
     tokio::fs::read(&tmp.0[0]).await.map(Bytes::from).map_err(|e| e.to_string())
 }
 
 async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response {
+    let cfg = s.config.lock().await.clone(); // one config for the whole request
     let start = Instant::now();
     let mut times = Vec::new();
     let mut headers = Vec::new();
@@ -261,11 +283,11 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response
         let answer = if question.is_empty() {
             "Sorry, I didn't catch that.".to_string()
         } else {
-            timed(&mut times, "llm", claude::ask(&s.convo, &question)).await.map_err(|e| ("llm", e))?
+            timed(&mut times, "llm", claude::ask(&s.convo, &question, &cfg)).await.map_err(|e| ("llm", e))?
         };
         // Headers have size limits; the full answer is in the audio.
         headers.push((HeaderName::from_static("x-answer"), pct(&cap(&answer, ANSWER_HEADER_CHARS))));
-        timed(&mut times, "tts", speech::synthesize(&answer, reply)).await.map_err(|e| ("tts", e))?;
+        timed(&mut times, "tts", speech::synthesize(&answer, &cfg.voice, reply)).await.map_err(|e| ("tts", e))?;
         println!("talk: heard {question:?}, answering {answer:?}");
         tokio::fs::read(reply).await.map_err(|e| ("tts", e.to_string()))
     }
@@ -273,6 +295,7 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response
     times.push(("total", start.elapsed()));
     let timing = times.iter().map(|(n, d)| format!("{n};dur={}", d.as_millis())).collect::<Vec<_>>().join(", ");
     println!("talk: {timing}");
+    *s.last_talk.lock().await = Some((Instant::now(), timing.clone()));
     headers.push((HeaderName::from_static("server-timing"), timing));
     match result {
         Ok(audio) => {
@@ -285,6 +308,48 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response
             (status, headers_map(headers), format!("{stage} failed: {e}\n")).into_response()
         }
     }
+}
+
+// Settings the phone app edits; see config.rs.
+async fn get_config(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&s.admin_token, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::Json(s.config.lock().await.to_json()).into_response()
+}
+
+// Any subset of the fields; all-or-nothing. Saved before it applies, so a restart keeps what the phone saw.
+// A new model or Linear setting takes effect on the next question (the Claude process is replaced then).
+async fn put_config(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&s.admin_token, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut cfg = s.config.lock().await;
+    let new = match serde_json::from_slice(&body).map_err(|e| e.to_string()).and_then(|v| cfg.merged(&v)) {
+        Ok(new) => new,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    if new.voice != cfg.voice && !speech::voice_file(&new.voice).is_file() {
+        return (StatusCode::BAD_REQUEST, format!("voice {} is not installed", new.voice)).into_response();
+    }
+    let json = new.to_json();
+    if let Err(e) = save_file(&s.dir, config::FILE, json.to_string().as_bytes()).await {
+        eprintln!("config: saving failed: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "could not save config").into_response();
+    }
+    println!("config: now {json}");
+    *cfg = new;
+    axum::Json(json).into_response()
+}
+
+// For the phone's status screen: version, uptime, and the stage times of the last /talk.
+async fn status(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&s.admin_token, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let last = s.last_talk.lock().await.clone().map(|(at, timing)| json!({"ago_s": at.elapsed().as_secs(), "timing": timing}));
+    axum::Json(json!({"version": env!("CARGO_PKG_VERSION"), "uptime_s": s.started.elapsed().as_secs(), "last_talk": last}))
+        .into_response()
 }
 
 fn headers_map(pairs: Vec<(HeaderName, String)>) -> axum::http::HeaderMap {
@@ -336,8 +401,9 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind WATCHMAN_ADDR");
     println!("listening on {addr}");
     let convo: Arc<claude::Conversation> = Default::default();
-    tokio::spawn(claude::warm(convo.clone())); // CLI and MCP start-up before the first question
-    axum::serve(listener, app_with(state(convo))).await.expect("server error");
+    let state = state(convo.clone());
+    tokio::spawn(claude::warm(convo, state.config.lock().await.clone())); // CLI and MCP start-up before the first question
+    axum::serve(listener, app_with(state)).await.expect("server error");
 }
 
 #[cfg(test)]
@@ -412,6 +478,10 @@ mod tests {
             convo: Default::default(),
             dir,
             notify_token: notify.map(Into::into),
+            admin_token: Some("adm1n".into()),
+            config: Default::default(),
+            started: Instant::now(),
+            last_talk: Default::default(),
             fcm: fcm.then(|| Arc::new(fcm::Fcm::new("/nonexistent".into()))),
             messages: Default::default(),
         }
@@ -534,6 +604,64 @@ mod tests {
         let left = std::fs::read_dir(&s.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("message-"));
         std::fs::remove_dir_all(&s.dir).unwrap();
         assert!(!left);
+    }
+
+    fn config_req(method: &str, auth: Option<&str>, body: &str) -> Request<Body> {
+        let mut r = Request::builder().method(method).uri("/config");
+        if let Some(a) = auth {
+            r = r.header(AUTHORIZATION, a);
+        }
+        r.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn config_requires_admin_bearer() {
+        let s = test_state("config-auth", Some("s3cret"), false);
+        for auth in [None, Some("Bearer s3cret"), Some("Bearer adm1"), Some("adm1n")] {
+            assert_eq!(send(&s, config_req("GET", auth, "")).await.0, 401, "{auth:?}");
+            assert_eq!(send(&s, config_req("PUT", auth, r#"{"model":"opus"}"#)).await.0, 401, "{auth:?}");
+        }
+        assert_eq!(send(&s, Request::get("/status").body(Body::empty()).unwrap()).await.0, 401);
+        let s = AppState { admin_token: None, ..s };
+        assert_eq!(send(&s, config_req("GET", Some("Bearer "), "")).await.0, 401);
+        assert_eq!(s.config.lock().await.model, "haiku");
+    }
+
+    #[tokio::test]
+    async fn config_put_validates_saves_and_applies() {
+        let s = test_state("config", None, false);
+        let auth = Some("Bearer adm1n");
+        let (status, _, body) = send(&s, config_req("GET", auth, "")).await;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), config::Config::default().to_json());
+        for bad in ["", "nope", r#"{"model":"gpt-9"}"#, r#"{"memory_turns":0}"#, r#"{"voice":"no-such-voice"}"#, r#"{"key":"x"}"#] {
+            assert_eq!(send(&s, config_req("PUT", auth, bad)).await.0, 400, "{bad}");
+        }
+        assert!(!s.dir.join(config::FILE).exists(), "a rejected PUT must not save");
+        let (status, _, body) = send(&s, config_req("PUT", auth, r#"{"model":"sonnet","memory_turns":3,"linear":false}"#)).await;
+        assert_eq!(status, 200, "{body}");
+        let want = config::Config { model: "sonnet".into(), memory_turns: 3, linear: false, ..Default::default() };
+        assert_eq!(*s.config.lock().await, want);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), want.to_json());
+        let path = s.dir.join(config::FILE);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(config::Config::load(&s.dir), want); // survives a restart
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_reports_version_and_last_talk() {
+        let s = test_state("status", None, false);
+        let req = || Request::get("/status").header(AUTHORIZATION, "Bearer adm1n").body(Body::empty()).unwrap();
+        let (status, _, body) = send(&s, req()).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert!(v["uptime_s"].is_u64() && v["last_talk"].is_null());
+        send(&s, talk_req(b"not audio".to_vec())).await; // fails at convert, still timed
+        let v: Value = serde_json::from_str(&send(&s, req()).await.2).unwrap();
+        assert!(v["last_talk"]["timing"].as_str().unwrap().starts_with("convert;dur="), "{v}");
+        let _ = std::fs::remove_dir_all(&s.dir);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // Claude via one long-lived Claude Code CLI process (`claude -p` in stream-json mode), signed in as
-// the owner: no API key on the server. Its only tool is Linear, read-only.
+// the owner: no API key on the server. Its only tool is Linear, read-only (off in config: no tools).
+use crate::config::Config;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
@@ -7,9 +8,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-const MODEL: &str = "haiku"; // fastest alias; ~1.9 s per call on the server vs ~3.3 s for sonnet
-const SYSTEM: &str = r#"You are a voice assistant on a smartwatch. Your reply is spoken aloud: one or two short sentences, plain words, no markdown, lists, links or emoji. Say numbers and issue IDs the way a person would: BEE-279 is "BEE two seventy-nine".
-You can look things up in Linear, read-only, and nothing else: you cannot create, change or delete anything. When asked for something you can't do, say so plainly in one sentence.
+// Model is in config: haiku is the fastest alias (~1.9 s per call on the server vs ~3.3 s for sonnet).
+const VOICE: &str = r#"You are a voice assistant on a smartwatch. Your reply is spoken aloud: one or two short sentences, plain words, no markdown, lists, links or emoji. Say numbers and issue IDs the way a person would: BEE-279 is "BEE two seventy-nine"."#;
+const NO_TOOLS: &str = "You have no tools: you cannot look anything up or change anything. When asked for something you can't do, say so plainly in one sentence.";
+const LINEAR: &str = r#"You can look things up in Linear, read-only, and nothing else: you cannot create, change or delete anything. When asked for something you can't do, say so plainly in one sentence.
 Linear tool: mcp__wrappers__linear_gql_read with {"account": NAME, "args": [GRAPHQL_QUERY]} or {"account": NAME, "args": [QUERY, VARIABLES_JSON]}. Queries only, never a mutation. Errors come back in the "errors" array.
 Accounts: "alvearics" (company-wide, team BEE) and "armada" (team ARM). Pick by issue prefix (BEE- is alvearics, ARM- is armada) or by team name. When it isn't clear which (for example "what's assigned to me"), query both and combine the answers.
 Useful queries:
@@ -21,8 +23,7 @@ const LINEAR_READ: &str = "mcp__wrappers__linear_gql_read";
 const WRAPPER_SERVICES: [&str; 8] =
     ["github", "linear_gql", "slack_api", "jira_api", "notion_api", "discord_api", "gmail", "gcloud_sa"];
 // Memory is the session's own: a turn sees every earlier turn in this process. To cap context (Linear
-// JSON replies pile up) the process is replaced after this many answers, which forgets everything.
-const KEEP_TURNS: usize = 6;
+// JSON replies pile up) the process is replaced after config.memory_turns answers, which forgets everything.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The Claude process and its conversation. One turn at a time: the lock is held for the whole turn.
@@ -34,6 +35,7 @@ struct Session {
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     turns: usize,
+    spawned: (String, bool), // (model, linear) it was started with; a config change replaces it
 }
 
 // The owner's `wrappers` MCP server (as `claude mcp get wrappers` shows), passed explicitly so user settings don't matter.
@@ -42,35 +44,39 @@ fn mcp_config() -> String {
     json!({"mcpServers": {"wrappers": {"type": "stdio", "command": "python3", "args": [server]}}}).to_string()
 }
 
-fn args() -> Vec<String> {
+fn args(model: &str, linear: bool) -> Vec<String> {
+    let system = format!("{VOICE}\n{}", if linear { LINEAR } else { NO_TOOLS });
+    // No built-in tools, no user/project settings or hooks, only our MCP server (if any), nothing saved.
+    let mut a: Vec<String> = ["-p", "--model", model, "--system-prompt", &system]
+        .into_iter()
+        .chain(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        .chain(["--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
+        // Anything not allowed is denied, never prompted for (a new wrapper tool would be listed but denied).
+        .chain(["--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none"])
+        .map(Into::into)
+        .collect();
+    if !linear {
+        return a; // strict and no --mcp-config: no MCP servers at all
+    }
     let deny: Vec<String> = WRAPPER_SERVICES
         .iter()
         .flat_map(|s| [format!("mcp__wrappers__{s}_read"), format!("mcp__wrappers__{s}_write")])
         .filter(|t| t != LINEAR_READ)
         .collect();
-    let mut a: Vec<String> = ["-p", "--model", MODEL, "--system-prompt", SYSTEM]
-        .into_iter()
-        .chain(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-        // No built-in tools, no user/project settings or hooks, only our MCP server, nothing saved.
-        .chain(["--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
-        .chain(["--strict-mcp-config", "--allowedTools", LINEAR_READ])
-        // Anything not allowed is denied, never prompted for (a new wrapper tool would be listed but denied).
-        .chain(["--permission-mode", "dontAsk", "--permission-prompts", "none"])
-        .map(Into::into)
-        .collect();
-    a.extend(["--mcp-config".into(), mcp_config(), "--disallowedTools".into(), deny.join(",")]);
+    a.extend(["--allowedTools".into(), LINEAR_READ.into(), "--mcp-config".into(), mcp_config()]);
+    a.extend(["--disallowedTools".into(), deny.join(",")]);
     a
 }
 
 impl Session {
-    fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    fn usable(&mut self, cfg: &Config) -> bool {
+        self.spawned == (cfg.model.clone(), cfg.linear) && matches!(self.child.try_wait(), Ok(None))
     }
 }
 
-fn spawn() -> Result<Session, String> {
+fn spawn(cfg: &Config) -> Result<Session, String> {
     let mut child = Command::new("claude")
-        .args(args())
+        .args(args(&cfg.model, cfg.linear))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit()) // into the server log
@@ -79,42 +85,42 @@ fn spawn() -> Result<Session, String> {
         .map_err(|e| format!("claude: {e}"))?;
     let stdin = child.stdin.take().expect("stdin piped");
     let stdout = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
-    Ok(Session { child, stdin, stdout, turns: 0 })
+    Ok(Session { child, stdin, stdout, turns: 0, spawned: (cfg.model.clone(), cfg.linear) })
 }
 
 /// Starts the process ahead of the first question (a failure is retried on that question).
-pub async fn warm(convo: std::sync::Arc<Conversation>) {
+pub async fn warm(convo: std::sync::Arc<Conversation>, cfg: Config) {
     let mut slot = convo.0.lock().await;
     if slot.is_none() {
-        *slot = spawn().inspect_err(|e| eprintln!("talk: starting {e}")).ok();
+        *slot = spawn(&cfg).inspect_err(|e| eprintln!("talk: starting {e}")).ok();
     }
 }
 
 /// Asks Claude and returns the spoken answer. The 30 s include waiting for an earlier turn to finish.
-pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String> {
-    tokio::time::timeout(TIMEOUT, ask_now(convo, question))
+pub async fn ask(convo: &Conversation, question: &str, cfg: &Config) -> Result<String, String> {
+    tokio::time::timeout(TIMEOUT, ask_now(convo, question, cfg))
         .await
         .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))?
 }
 
-async fn ask_now(convo: &Conversation, question: &str) -> Result<String, String> {
+async fn ask_now(convo: &Conversation, question: &str, cfg: &Config) -> Result<String, String> {
     let mut slot = convo.0.lock().await;
     // Taken out for the turn: if the turn fails, times out or this request is dropped mid-turn, the
     // session is dropped with it (killing the process), so a stuck or half-read turn can't reach the next one.
-    // Respawn on first use, or when the process died since the last turn.
-    let mut session = match slot.take().map(|mut s| (s.alive(), s)) {
+    // Respawn on first use, when the process died since the last turn, or when model or tools changed.
+    let mut session = match slot.take().map(|mut s| (s.usable(cfg), s)) {
         Some((true, s)) => s,
-        _ => spawn()?,
+        _ => spawn(cfg)?,
     };
     let reply = turn(&mut session, question).await?;
     let (answer, keep) = answer_text(&reply)?;
     session.turns += 1;
     // A refusal is not kept: it would stay in the session, so start over. Respawning now warms the new
     // process (CLI and MCP start-up) while this answer is spoken.
-    *slot = if keep && session.turns < KEEP_TURNS {
+    *slot = if keep && session.turns < cfg.memory_turns {
         Some(session)
     } else {
-        spawn().inspect_err(|e| eprintln!("talk: respawning {e}")).ok() // retried on the next question
+        spawn(cfg).inspect_err(|e| eprintln!("talk: respawning {e}")).ok() // retried on the next question
     };
     Ok(answer)
 }
@@ -171,7 +177,7 @@ mod tests {
 
     #[test]
     fn args_allow_only_linear_read() {
-        let a = args();
+        let a = args("haiku", true);
         let after = |flag: &str| &a[a.iter().position(|x| x == flag).unwrap() + 1];
         assert_eq!(after("--tools"), "");
         assert_eq!(after("--allowedTools"), LINEAR_READ);
@@ -183,6 +189,18 @@ mod tests {
         let deny: Vec<&str> = after("--disallowedTools").split(',').collect();
         assert_eq!(deny.len(), 15);
         assert!(deny.contains(&"mcp__wrappers__linear_gql_write") && !deny.contains(&LINEAR_READ));
+        assert!(after("--system-prompt").contains("Linear tool:"));
+    }
+
+    #[test]
+    fn args_without_linear_have_no_tools() {
+        let a = args("sonnet", false);
+        let after = |flag: &str| &a[a.iter().position(|x| x == flag).unwrap() + 1];
+        assert_eq!(after("--model"), "sonnet");
+        assert_eq!(after("--tools"), "");
+        assert!(a.contains(&"--strict-mcp-config".into()));
+        assert!(!a.iter().any(|x| x == "--mcp-config" || x == "--allowedTools"));
+        assert!(after("--system-prompt").contains("You have no tools") && !after("--system-prompt").contains("Linear"));
     }
 
     #[test]
@@ -207,10 +225,10 @@ mod live {
     #[tokio::test]
     #[ignore]
     async fn live_linear() {
-        let c = Conversation::default();
+        let (c, cfg) = (Conversation::default(), Config::default());
         for q in ["What is the capital of Sweden?", "What's the status of BEE-279?", "And who is it assigned to?", "What's assigned to me in Linear?", "Close BEE-279."] {
             let t = std::time::Instant::now();
-            println!("{q} -> {:?} ({:?})", ask(&c, q).await, t.elapsed());
+            println!("{q} -> {:?} ({:?})", ask(&c, q, &cfg).await, t.elapsed());
         }
     }
 }

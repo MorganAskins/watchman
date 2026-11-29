@@ -53,3 +53,18 @@
 - [ ] Run on the always-on server, listening on its tailnet address only
 - [ ] HTTPS via `tailscale cert` (MagicDNS name)
 - [ ] Bearer tokens for watch and services anyway (tailnet is the first lock, not the only one); `/device` is unauthenticated
+
+## 6. Companion phone app
+- [x] Phone module `watch/phone` (Compose, owner's palette), same applicationId as the watch for the Data Layer
+- [x] Server: `GET/PUT /config` (model, memory length, voice, Linear on/off), saved to `config.json`; `GET /status`
+- [x] Phone screens: server connection, status, server settings, watch settings
+- [x] Watch reads URLs/token pushed from the phone, falls back to the build's defaults
+- [ ] Confirm on the phone: Save and test → `connected`; Status shows version and the last talk (owner)
+- [ ] Confirm: change the model on the phone, ask on the watch, server log shows the new `--model` (owner)
+- [ ] Confirm: send watch settings, reopen Watchman on the watch, Ping shows the sent URL (owner)
+- [ ] Watch applies new settings while open (WearableListenerService), not only when it comes forward
+- [ ] Voice picker: list installed Piper voices instead of a text field
+- [ ] Server checks the watch's bearer token (step 5); http hosts beyond the two defaults need network_security_config
+- [ ] Later: update the watch/server software from the phone
+- [ ] Later: push new watch APKs from the phone
+
