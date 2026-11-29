@@ -132,15 +132,20 @@ class MainActivity : ComponentActivity() {
         if (BuildConfig.DEBUG && savedInstanceState == null) intent.getStringExtra("state")?.let(vm::forceState)
         if (savedInstanceState == null) {
             if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) openMessage(intent) // not again from Recents
-            FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
-                if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
-                else Log.w(TAG, "fcm token: ${t.exception}")
-            }
         }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
         setContent { MaterialTheme(colorScheme = WatchmanColors) { TalkScreen(vm) } }
+    }
+
+    // Every time the app comes forward, not only on a fresh onCreate: reopening a live activity skips onCreate.
+    override fun onStart() {
+        super.onStart()
+        FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
+            if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
+            else Log.w(TAG, "fcm token: ${t.exception}")
+        }
     }
 
     // A notification tap while the activity is already open (singleTop).
@@ -545,9 +550,15 @@ private fun getMessage(network: Network, url: String): Triple<ByteArray, String,
 }
 
 // Sends the push token to the server over the routed network. Blocking: call off the main thread.
+// Retries with backoff (2, 4, 8 s): at app start the link to the server is often not up yet.
 fun registerDevice(context: Context, token: String) {
-    val (route, url, r) = routed(context, "/device") { n, u -> post(n, u, "application/json", JSONObject().put("token", token).toString().toByteArray(), 10_000) {} }
-    Log.i(TAG, r.fold({ "device registered · $route" }, { "device: ${errorStatus(it)} · $route\n${errorDetail(url, it)}" }))
+    for (attempt in 1..4) {
+        val (route, url, r) = routed(context, "/device") { n, u -> post(n, u, "application/json", JSONObject().put("token", token).toString().toByteArray(), 10_000) {} }
+        r.onSuccess { Log.i(TAG, "device registered · $route"); return }
+        r.onFailure { Log.w(TAG, "device: attempt $attempt failed: ${errorStatus(it)} · $route\n${errorDetail(url, it)}") }
+        if (attempt < 4) Thread.sleep(1000L shl attempt)
+    }
+    Log.e(TAG, "device: not registered, gave up after 4 attempts")
 }
 
 private fun <T> viaBluetooth(cm: ConnectivityManager, block: (Network) -> T): T {
