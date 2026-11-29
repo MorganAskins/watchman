@@ -11,6 +11,11 @@ fn models() -> PathBuf {
     std::env::var_os("WATCHMAN_MODELS").filter(|v| !v.is_empty()).map(Into::into).unwrap_or_else(|| "models".into())
 }
 
+/// The Piper model for a voice name (validated by config: a plain file name).
+pub fn voice_file(voice: &str) -> PathBuf {
+    models().join(format!("{voice}.onnx"))
+}
+
 // Runs cmd (feeding stdin if given) and returns stdout, or an error naming the tool and its stderr.
 async fn run(cmd: Command, stdin: Option<&str>) -> Result<String, String> {
     let name = cmd.as_std().get_program().to_string_lossy().into_owned();
@@ -54,10 +59,10 @@ pub async fn transcribe(wav: &Path) -> Result<String, String> {
 }
 
 /// Piper: text → WAV file (22.05 kHz mono), which the watch's MediaPlayer plays.
-pub async fn synthesize(text: &str, wav: &Path) -> Result<(), String> {
+pub async fn synthesize(text: &str, voice: &str, wav: &Path) -> Result<(), String> {
     let m = models();
     let mut cmd = Command::new(m.join("piper/piper"));
-    cmd.arg("--model").arg(m.join("en_US-lessac-medium.onnx")).arg("--output_file").arg(wav);
+    cmd.arg("--model").arg(voice_file(voice)).arg("--output_file").arg(wav);
     // Piper reads one utterance per line; the answer is spoken as one.
     run(cmd, Some(&format!("{}\n", text.replace(['\r', '\n'], " ")))).await.map(drop)
 }
@@ -100,7 +105,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("watchman-speech-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (spoken, wav) = (dir.join("spoken.wav"), dir.join("16k.wav"));
-        synthesize("The weather is sunny today.", &spoken).await.unwrap();
+        synthesize("The weather is sunny today.", "en_US-lessac-medium", &spoken).await.unwrap();
         to_wav(&spoken, &wav).await.unwrap();
         let heard = transcribe(&wav).await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
