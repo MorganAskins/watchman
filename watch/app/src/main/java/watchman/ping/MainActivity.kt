@@ -2,6 +2,7 @@ package watchman.ping
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
@@ -71,6 +72,7 @@ import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.lazy.TransformationSpec
 import androidx.wear.compose.material3.lazy.rememberTransformationSpec
 import androidx.wear.compose.material3.lazy.transformedHeight
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +80,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -87,12 +90,15 @@ import java.net.URLDecoder
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val TAG = "watchman"
+internal const val TAG = "watchman"
 private const val CLIP_TYPE = "audio/mp4"
 private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30 s
+// The activity is exported (launcher), so an id extra from another app is untrusted.
+internal val MESSAGE_ID = Regex("[0-9a-f]{32}")
 
 // Warm amber on true black: OLED-friendly, and nothing like the default Wear purple.
 private val WatchmanColors = ColorScheme(
@@ -124,8 +130,32 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Debug builds only: `adb shell am start ... --es state <name>` shows a canned screen for screenshots.
         if (BuildConfig.DEBUG && savedInstanceState == null) intent.getStringExtra("state")?.let(vm::forceState)
+        if (savedInstanceState == null) {
+            if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) openMessage(intent) // not again from Recents
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
         setContent { MaterialTheme(colorScheme = WatchmanColors) { TalkScreen(vm) } }
     }
+
+    // Every time the app comes forward, not only on a fresh onCreate: reopening a live activity skips onCreate.
+    override fun onStart() {
+        super.onStart()
+        FirebaseMessaging.getInstance().token.addOnCompleteListener { t ->
+            if (t.isSuccessful) thread { registerDevice(applicationContext, t.result) }
+            else Log.w(TAG, "fcm token: ${t.exception}")
+        }
+    }
+
+    // A notification tap while the activity is already open (singleTop).
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openMessage(intent)
+    }
+
+    private fun openMessage(intent: Intent) =
+        intent.getStringExtra("id")?.takeIf { it.matches(MESSAGE_ID) }?.let { vm.message(applicationContext, it) }
 }
 
 sealed interface Phase {
@@ -150,6 +180,7 @@ class TalkViewModel : ViewModel() {
     private var job: Job? = null
     private var recorder: MediaRecorder? = null
     private var limit: Job? = null
+    private var waiting: String? = null // a message tapped mid-recording; fetched after that talk
 
     private fun show(phase: Phase, status: String, detail: String = "") {
         this.phase = phase
@@ -165,7 +196,7 @@ class TalkViewModel : ViewModel() {
             pingResult = r
             val (_, status, detail) = r
             Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
-        }
+        }.apply { invokeOnCompletion { if (it is CancellationException) pingResult = null } } // cut short by a message tap
     }
 
     fun micDenied() = show(Phase.Error, "no mic permission")
@@ -203,16 +234,31 @@ class TalkViewModel : ViewModel() {
         limit?.cancel()
         val ok = try { r.stop(); true } catch (e: RuntimeException) { false } // throws if nothing was recorded
         r.release()
-        if (!ok) return show(Phase.Error, "too short")
+        if (!ok) { show(Phase.Error, "too short"); fetchWaiting(context); return }
         show(Phase.Sending, "sending")
-        job = viewModelScope.launch { talk(context) }
+        job = viewModelScope.launch {
+            // Speech-to-text, Claude and text-to-speech all run before the first byte.
+            reply(context, "/talk") { n, u -> post(n, u, CLIP_TYPE, clipFile(context).readBytes(), 60_000) {
+                Triple(inputStream.use { it.readBytes() }, text("X-Transcript"), text("X-Answer")) } }
+            fetchWaiting(context)
+        }
     }
 
-    // Uploads the recorded clip over the routed network, then plays the reply with its text on screen.
-    private suspend fun talk(context: Context) {
-        val (route, url, reply) = withContext(Dispatchers.IO) {
-            routed(context, "/talk") { network, url -> post(network, url, clipFile(context).readBytes()) }
-        }
+    // A pushed message, fetched and played like a talk reply. A tap means now: it cuts short a ping, fetch or
+    // playback (play() releases its player on cancel), but a recording keeps going and the message follows its reply.
+    fun message(context: Context, id: String) {
+        if (recorder != null) { waiting = id; return }
+        job?.cancel()
+        transcript = ""
+        show(Phase.Sending, "fetching")
+        job = viewModelScope.launch { reply(context, "/message/$id") { n, u -> getMessage(n, u) } }
+    }
+
+    private fun fetchWaiting(context: Context) = waiting?.let { waiting = null; message(context, it) }
+
+    // Fetches path over the routed network, then plays the reply with its text on screen.
+    private suspend fun reply(context: Context, path: String, block: (Network, String) -> Triple<ByteArray, String, String>) {
+        val (route, url, reply) = withContext(Dispatchers.IO) { routed(context, path, block) }
         try {
             val (audio, heard, answer) = reply.getOrThrow()
             val file = File(context.cacheDir, "reply.wav")
@@ -223,7 +269,10 @@ class TalkViewModel : ViewModel() {
             show(Phase.Done, "done · $route", answer)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            show(Phase.Error, "${errorStatus(e)} · $route", errorDetail(url, e))
+            val text = (e as? HttpError)?.text.orEmpty()
+            // A message whose speech failed: show its text as the answer.
+            if (text.isNotEmpty()) show(Phase.Done, "${errorStatus(e)} no audio · $route", text)
+            else show(Phase.Error, "${errorStatus(e)} · $route", errorDetail(url, e))
         }
     }
 
@@ -416,14 +465,17 @@ private fun PulseRing(color: Color, periodMs: Int) {
 
 private class NoBluetoothLink : Exception("no Bluetooth network within 10s; is the phone connected?")
 
-private class HttpError(val code: Int, body: String) : IOException("HTTP $code $body")
+private class HttpError(val code: Int, body: String, val text: String = "") : IOException("HTTP $code $body")
 
 // Picks the route and runs block on it: route name, full URL, and the result or failure.
 // On Wi-Fi, call the LAN address over Wi-Fi: the Bluetooth proxy connects but never answers then.
 // Otherwise force the phone's Bluetooth proxy, the only path to the tailnet host.
 private fun <T> routed(context: Context, path: String, block: (Network, String) -> T): Triple<String, String, Result<T>> {
     val cm = context.getSystemService(ConnectivityManager::class.java)
-    val wifi = cm.activeNetwork?.takeIf {
+    // Any connected Wi-Fi, not only the default: with the phone near, Wear keeps the Bluetooth proxy as the
+    // default network while Wi-Fi is also up, and the tailnet route through the phone may be down.
+    @Suppress("DEPRECATION")
+    val wifi = cm.allNetworks.firstOrNull {
         cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }
     val (route, url) = if (wifi != null) "wifi" to BuildConfig.HOME_URL + path else "bluetooth" to BuildConfig.SERVER_URL + path
@@ -458,28 +510,58 @@ private fun get(network: Network, url: String): String {
     }
 }
 
-// POSTs the clip; returns the reply audio, transcript and answer, or throws HttpError on a non-2xx status.
-private fun post(network: Network, url: String, clip: ByteArray): Triple<ByteArray, String, String> {
+// POSTs body; runs read on a 2xx response, else throws HttpError.
+private fun <T> post(network: Network, url: String, type: String, body: ByteArray, readMs: Int,
+                     read: HttpURLConnection.() -> T): T {
     val conn = network.openConnection(URL(url)) as HttpURLConnection
     conn.connectTimeout = 10_000
-    conn.readTimeout = 60_000 // speech-to-text, Claude and text-to-speech all run before the first byte
+    conn.readTimeout = readMs
     try {
         conn.requestMethod = "POST"
         conn.doOutput = true
-        conn.setRequestProperty("Content-Type", CLIP_TYPE)
-        conn.setFixedLengthStreamingMode(clip.size)
-        conn.outputStream.use { it.write(clip) }
-        if (conn.responseCode !in 200..299) {
-            // The server's reason is one short line; cap anything else (e.g. a proxy's HTML page).
-            val reason = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300)
-            throw HttpError(conn.responseCode, reason)
-        }
-        // The server percent-encodes both texts (headers are ASCII only).
-        fun header(name: String) = URLDecoder.decode(conn.getHeaderField(name).orEmpty(), "UTF-8")
-        return Triple(conn.inputStream.use { it.readBytes() }, header("X-Transcript"), header("X-Answer"))
+        conn.setRequestProperty("Content-Type", type)
+        conn.setFixedLengthStreamingMode(body.size)
+        conn.outputStream.use { it.write(body) }
+        conn.check()
+        return conn.read()
     } finally {
         conn.disconnect()
     }
+}
+
+// Throws HttpError on a non-2xx status; the server's reason is one short line, so cap anything else (e.g. a proxy's HTML page).
+private fun HttpURLConnection.check(text: String = "") {
+    if (responseCode !in 200..299)
+        throw HttpError(responseCode, errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300), text)
+}
+
+// The server percent-encodes texts in headers (ASCII only).
+private fun HttpURLConnection.text(name: String) = URLDecoder.decode(getHeaderField(name).orEmpty(), "UTF-8")
+
+// GETs a pushed message: WAV, no transcript, and the text from X-Text.
+private fun getMessage(network: Network, url: String): Triple<ByteArray, String, String> {
+    val conn = network.openConnection(URL(url)) as HttpURLConnection
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 30_000 // Piper runs before the first byte
+    try {
+        val text = conn.text("X-Text") // before check(): a TTS failure (500) still carries the text
+        conn.check(text)
+        return Triple(conn.inputStream.use { it.readBytes() }, "", text)
+    } finally {
+        conn.disconnect()
+    }
+}
+
+// Sends the push token to the server over the routed network. Blocking: call off the main thread.
+// Retries with backoff (2, 4, 8 s): at app start the link to the server is often not up yet.
+fun registerDevice(context: Context, token: String) {
+    for (attempt in 1..4) {
+        val (route, url, r) = routed(context, "/device") { n, u -> post(n, u, "application/json", JSONObject().put("token", token).toString().toByteArray(), 10_000) {} }
+        r.onSuccess { Log.i(TAG, "device registered · $route"); return }
+        r.onFailure { Log.w(TAG, "device: attempt $attempt failed: ${errorStatus(it)} · $route\n${errorDetail(url, it)}") }
+        if (attempt < 4) Thread.sleep(1000L shl attempt)
+    }
+    Log.e(TAG, "device: not registered, gave up after 4 attempts")
 }
 
 private fun <T> viaBluetooth(cm: ConnectivityManager, block: (Network) -> T): T {

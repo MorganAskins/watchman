@@ -36,8 +36,13 @@ by voice.
   `X-Transcript` / `X-Answer` headers (percent-encoded UTF-8), stage times in `Server-Timing`
 - `POST /prompt`: from a service: `{ service, message, choices?, callback, ttl }`
   → watchman speaks it on the watch; the answer goes to `callback`
-- `GET /audio/{id}`: a reply or prompt clip for the watch to play
-- `POST /device`: the watch registers its push token
+- `POST /notify`: from a service (bearer `WATCHMAN_NOTIFY_TOKEN`): `{ "text" }` (1–1000 characters)
+  → `{ "id" }` after a push to the watch. 401 bad token, 400 bad body, 413 over 16 KiB, 503 push not
+  configured, 409 no device registered, 500 device token unreadable, 502 push failed (body names the FCM
+  error, e.g. `UNREGISTERED`); a failed push forgets the message
+- `GET /message/{id}`: a pushed message as speech (WAV), its text in `X-Text` (percent-encoded); 404 unknown id.
+  Speech made once: pre-warmed right after the push, then cached with the message
+- `POST /device`: the watch registers its push token, `{ "token" }` (unauthenticated for now)
 
 watchman runs on my always-on server and is reachable only on my Tailscale
 network. Services and the watch also authenticate with bearer tokens.
@@ -97,7 +102,7 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
      watch has no Tailscale, so it can't reach `100.64.0.1`.
 
    **Routes:** the app picks one by the watch's active network.
-   - **Wi-Fi** (active network has `TRANSPORT_WIFI`): calls the home-LAN URL
+   - **Wi-Fi** (any connected network has `TRANSPORT_WIFI`, default or not): calls the home-LAN URL
      (`homeUrl`, default `http://192.168.1.10:8080`) bound to that Wi-Fi
      network. Needed because with Wi-Fi on, the Bluetooth proxy route opens a
      connection but never returns data (read timeout).
@@ -137,10 +142,9 @@ Question: can the watch record a clip, send it, and play a reply?
 ## Voice loop (step 2)
 
 `POST /talk` now answers: clip → ffmpeg (16 kHz mono WAV, cut at 30 s) →
-whisper.cpp (`base.en`) → Claude (`claude -p --model haiku`, no tools, last 6
-exchanges kept in memory so follow-ups work; lost on restart; refusals and
-errors are not kept) → Piper (`en_US-lessac-medium`) → WAV reply. Each stage is
-one subprocess in `src/speech.rs` / `src/claude.rs`; Claude has 30 s. Silence,
+whisper.cpp (`base.en`) → Claude (haiku, through one long-lived Claude Code CLI
+process; can read Linear, see step 3) → Piper (`en_US-lessac-medium`) → WAV reply. Each stage is
+one subprocess in `src/speech.rs` (Claude is one long-lived process in `src/claude.rs`, shared by all requests); Claude has 30 s, including waiting for another question's turn. Silence,
 no words or only whisper's silence fillers ("you", "thank you") → "Sorry, I
 didn't catch that." without calling Claude. `X-Answer` is cut at 500
 characters (the audio has all of it). A failed stage returns 500 (502 for
@@ -182,3 +186,59 @@ The last 50 clips are kept in `$WATCHMAN_DATA` (owner-only, 0600); older ones ar
 
 whisper-cli peak memory: ~281 MB (base.en); Piper ~190 MB.
 
+
+## Linear, read-only (step 3)
+
+Spoken questions can look things up in Linear ("what's the status of BEE-279?",
+"what's assigned to me?"). Nothing can be changed.
+
+- **One long-lived Claude process** (`src/claude.rs`), started when the server starts
+  instead of one `claude -p` per question, so CLI and MCP start-up are
+  paid once: `claude -p --model haiku --input-format stream-json
+  --output-format stream-json --verbose`. Each question is one JSON user
+  message on its stdin; the answer is the `result` event on its stdout.
+  Questions take turns (one at a time); each has 30 s, waiting included.
+- **Memory** is the session's own, so follow-ups work. After 6 answers, a
+  refusal, an error, a timeout or a dropped request, the process is killed and
+  a fresh one (empty memory) takes over; a process that died is replaced on the
+  next question. Lost on server restart.
+- **Tools:** no built-in tools (`--tools ''`), user/project settings ignored
+  (`--setting-sources ''`), and exactly one MCP server, the owner's `wrappers`
+  (`python3 ~/.homefiles/mcp/server.py`), passed inline with `--mcp-config` and
+  `--strict-mcp-config`. Only `mcp__wrappers__linear_gql_read` is allowed; every
+  other wrappers tool (GitHub, Slack, Jira, Notion, Discord, Gmail, gcloud and
+  `linear_gql_write`) is in `--disallowedTools`, and `--permission-mode dontAsk
+  --permission-prompts none` denies anything else without asking.
+- **Accounts:** the system prompt picks `alvearics` for BEE- issues and
+  `armada` for ARM- issues (or by team name); when it can't tell ("assigned to
+  me"), it queries both.
+- Live check (real CLI and Linear): `cargo test live_linear -- --ignored --nocapture`.
+
+**Latency on the server** (`POST /talk`, Piper-recorded clips, warm process; Claude stage / total):
+no tool ("capital of Sweden?") 0.63 s / 2.0 s (was ~1.9 s for `claude -p` per call);
+follow-up from memory 0.62 s / 2.1 s; one Linear lookup ("status of BEE-279?")
+1.8 s / 3.7 s; both accounts ("assigned to me?") 2.9 s / 5.2 s. Speech-to-text is
+a steady ~1 s; text-to-speech grows with the answer (0.4–1.3 s).
+
+## Push (step 4, first cut)
+
+A service sends text; the watch buzzes, and a tap plays it.
+
+- **Server env:** `WATCHMAN_FCM_SA` is the path to the Firebase service-account JSON
+  (`project_id` is read from it; nothing from it is ever logged). `WATCHMAN_NOTIFY_TOKEN`
+  is the bearer token services must send. Unset either and `/notify` refuses (503 / 401).
+- **Send:**
+  ```sh
+  curl -sS -H "Authorization: Bearer $WATCHMAN_NOTIFY_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"text":"Build finished"}' http://100.64.0.1:8080/notify
+  ```
+- **Watch:** registers its FCM token (`POST /device`) on every start and whenever the token
+  changes. A push posts a notification whose channel uses the default sound and vibration, so
+  ringer mode, Do Not Disturb and Bedtime apply. Tapping it opens Watchman, which fetches
+  `/message/{id}`, plays it and shows the text. A tap cuts short a reply that is playing;
+  mid-recording, the message plays after that talk's reply. If speech fails, the text still
+  shows. Without notification permission the push is only logged.
+- **Privacy:** the push carries only `type` and `id`; the text stays on the server and is
+  fetched over the tailnet. Messages are kept in memory (last 50) and lost on restart.
+- **Build:** `watch/app/google-services.json` (from the Firebase console) is needed to build
+  the watch app and is gitignored.

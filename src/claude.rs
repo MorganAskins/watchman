@@ -1,69 +1,143 @@
-// Claude via the Claude Code CLI (`claude -p`), signed in as the owner: no API key on the server.
-use serde_json::Value;
-use std::collections::VecDeque;
+// Claude via one long-lived Claude Code CLI process (`claude -p` in stream-json mode), signed in as
+// the owner: no API key on the server. Its only tool is Linear, read-only.
+use serde_json::{Value, json};
+use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 const MODEL: &str = "haiku"; // fastest alias; ~1.9 s per call on the server vs ~3.3 s for sonnet
-const SYSTEM: &str = "You are a voice assistant on a smartwatch; answer in one or two short spoken sentences.";
+const SYSTEM: &str = r#"You are a voice assistant on a smartwatch. Your reply is spoken aloud: one or two short sentences, plain words, no markdown, lists, links or emoji. Say numbers and issue IDs the way a person would: BEE-279 is "BEE two seventy-nine".
+You can look things up in Linear, read-only, and nothing else: you cannot create, change or delete anything. When asked for something you can't do, say so plainly in one sentence.
+Linear tool: mcp__wrappers__linear_gql_read with {"account": NAME, "args": [GRAPHQL_QUERY]} or {"account": NAME, "args": [QUERY, VARIABLES_JSON]}. Queries only, never a mutation. Errors come back in the "errors" array.
+Accounts: "alvearics" (company-wide, team BEE) and "armada" (team ARM). Pick by issue prefix (BEE- is alvearics, ARM- is armada) or by team name. When it isn't clear which (for example "what's assigned to me"), query both and combine the answers.
+Useful queries:
+{ issue(id: "BEE-279") { identifier title state { name } assignee { name } priorityLabel dueDate } }
+{ viewer { assignedIssues(first: 10, filter: {state: {type: {in: ["started", "unstarted"]}}}) { nodes { identifier title state { name } } } } }
+query($q: String!) { searchIssues(term: $q, first: 5) { nodes { identifier title state { name } } } }"#;
+const LINEAR_READ: &str = "mcp__wrappers__linear_gql_read";
+// server.py exposes <svc>_read/_write for each of these and has no option to expose fewer.
+const WRAPPER_SERVICES: [&str; 8] =
+    ["github", "linear_gql", "slack_api", "jira_api", "notion_api", "discord_api", "gmail", "gcloud_sa"];
+// Memory is the session's own: a turn sees every earlier turn in this process. To cap context (Linear
+// JSON replies pile up) the process is replaced after this many answers, which forgets everything.
 const KEEP_TURNS: usize = 6;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The last few (question, answer) pairs, so follow-ups work. In memory: lost on restart.
-// The lock is held only to read or append, never across the CLI call, so overlapping requests
-// run in parallel; each sees the turns finished before it started.
+/// The Claude process and its conversation. One turn at a time: the lock is held for the whole turn.
 #[derive(Default)]
-pub struct Conversation(Mutex<Turns>);
+pub struct Conversation(Mutex<Option<Session>>);
 
-#[derive(Default)]
-struct Turns(VecDeque<(String, String)>);
+struct Session {
+    child: Child, // kill_on_drop: dropping the Session kills the process
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    turns: usize,
+}
 
-impl Turns {
-    // History and question as one prompt (each CLI call is a fresh session).
-    fn prompt(&self, question: &str) -> String {
-        if self.0.is_empty() {
-            return question.into();
-        }
-        let mut p = String::from("Conversation so far:\n");
-        for (q, a) in &self.0 {
-            p += &format!("User: {q}\nAssistant: {a}\n");
-        }
-        p + &format!("\nUser: {question}")
-    }
+// The owner's `wrappers` MCP server (as `claude mcp get wrappers` shows), passed explicitly so user settings don't matter.
+fn mcp_config() -> String {
+    let server = format!("{}/.homefiles/mcp/server.py", std::env::var("HOME").unwrap_or_default());
+    json!({"mcpServers": {"wrappers": {"type": "stdio", "command": "python3", "args": [server]}}}).to_string()
+}
 
-    fn remember(&mut self, question: &str, answer: &str) {
-        self.0.push_back((question.into(), answer.into()));
-        while self.0.len() > KEEP_TURNS {
-            self.0.pop_front();
-        }
+fn args() -> Vec<String> {
+    let deny: Vec<String> = WRAPPER_SERVICES
+        .iter()
+        .flat_map(|s| [format!("mcp__wrappers__{s}_read"), format!("mcp__wrappers__{s}_write")])
+        .filter(|t| t != LINEAR_READ)
+        .collect();
+    let mut a: Vec<String> = ["-p", "--model", MODEL, "--system-prompt", SYSTEM]
+        .into_iter()
+        .chain(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        // No built-in tools, no user/project settings or hooks, only our MCP server, nothing saved.
+        .chain(["--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"])
+        .chain(["--strict-mcp-config", "--allowedTools", LINEAR_READ])
+        // Anything not allowed is denied, never prompted for (a new wrapper tool would be listed but denied).
+        .chain(["--permission-mode", "dontAsk", "--permission-prompts", "none"])
+        .map(Into::into)
+        .collect();
+    a.extend(["--mcp-config".into(), mcp_config(), "--disallowedTools".into(), deny.join(",")]);
+    a
+}
+
+impl Session {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 
-/// Asks Claude and returns the spoken answer. Only real answers are remembered, not refusals or errors.
-pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String> {
-    let prompt = convo.0.lock().await.prompt(question);
-    let mut cmd = Command::new("claude");
-    cmd.args(["-p", "--model", MODEL, "--output-format", "json", "--system-prompt", SYSTEM])
-        // Answer only: no tools, no user/project settings or hooks, no MCP servers, nothing saved.
-        .args(["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands"])
-        .arg("--no-session-persistence");
-    // Prompt on stdin, so a transcript starting with "-" can't be read as a flag.
-    let out = tokio::time::timeout(TIMEOUT, crate::speech::output(cmd, Some(&prompt)))
-        .await
-        .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))??;
-    // On failure (e.g. signed out) the CLI exits non-zero with the reason in the JSON on stdout.
-    let reply: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        format!("claude {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim())
-    })?;
-    let (answer, keep) = answer_text(&reply)?;
-    if keep {
-        convo.0.lock().await.remember(question, &answer);
+fn spawn() -> Result<Session, String> {
+    let mut child = Command::new("claude")
+        .args(args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit()) // into the server log
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("claude: {e}"))?;
+    let stdin = child.stdin.take().expect("stdin piped");
+    let stdout = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
+    Ok(Session { child, stdin, stdout, turns: 0 })
+}
+
+/// Starts the process ahead of the first question (a failure is retried on that question).
+pub async fn warm(convo: std::sync::Arc<Conversation>) {
+    let mut slot = convo.0.lock().await;
+    if slot.is_none() {
+        *slot = spawn().inspect_err(|e| eprintln!("talk: starting {e}")).ok();
     }
+}
+
+/// Asks Claude and returns the spoken answer. The 30 s include waiting for an earlier turn to finish.
+pub async fn ask(convo: &Conversation, question: &str) -> Result<String, String> {
+    tokio::time::timeout(TIMEOUT, ask_now(convo, question))
+        .await
+        .map_err(|_| format!("claude: no answer within {} s", TIMEOUT.as_secs()))?
+}
+
+async fn ask_now(convo: &Conversation, question: &str) -> Result<String, String> {
+    let mut slot = convo.0.lock().await;
+    // Taken out for the turn: if the turn fails, times out or this request is dropped mid-turn, the
+    // session is dropped with it (killing the process), so a stuck or half-read turn can't reach the next one.
+    // Respawn on first use, or when the process died since the last turn.
+    let mut session = match slot.take().map(|mut s| (s.alive(), s)) {
+        Some((true, s)) => s,
+        _ => spawn()?,
+    };
+    let reply = turn(&mut session, question).await?;
+    let (answer, keep) = answer_text(&reply)?;
+    session.turns += 1;
+    // A refusal is not kept: it would stay in the session, so start over. Respawning now warms the new
+    // process (CLI and MCP start-up) while this answer is spoken.
+    *slot = if keep && session.turns < KEEP_TURNS {
+        Some(session)
+    } else {
+        spawn().inspect_err(|e| eprintln!("talk: respawning {e}")).ok() // retried on the next question
+    };
     Ok(answer)
 }
 
-// The answer, and whether it belongs in memory (a refusal becomes a spoken apology that is not kept).
+// Sends one user message and reads events up to its `result`.
+async fn turn(s: &mut Session, question: &str) -> Result<Value, String> {
+    let msg = json!({"type": "user", "message": {"role": "user", "content": question}});
+    s.stdin.write_all(format!("{msg}\n").as_bytes()).await.map_err(|e| format!("claude stdin: {e}"))?;
+    s.stdin.flush().await.map_err(|e| format!("claude stdin: {e}"))?;
+    while let Some(line) = s.stdout.next_line().await.map_err(|e| format!("claude stdout: {e}"))? {
+        if let Some(result) = result_event(&line) {
+            return Ok(result);
+        }
+    }
+    Err("claude exited without an answer (signed out? see server log)".into())
+}
+
+// The `result` event that ends a turn; other events (init, assistant, tool use) are skipped.
+fn result_event(line: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(line).ok().filter(|v| v["type"] == "result")
+}
+
+// The answer, and whether it may stay in memory (a refusal becomes a spoken apology that is not kept).
 fn answer_text(reply: &Value) -> Result<(String, bool), String> {
     if reply["is_error"] == true {
         return Err(format!("claude: {}", reply["result"].as_str().unwrap_or("error")));
@@ -73,7 +147,7 @@ fn answer_text(reply: &Value) -> Result<(String, bool), String> {
         Some("max_tokens") => return Err("claude: answer cut off at max_tokens".into()),
         _ => {}
     }
-    // History goes in as "User:/Assistant:" lines, so the model may echo the label back.
+    // Kept from the old "User:/Assistant:" history prompt; harmless if the model never echoes the label.
     let text = reply["result"].as_str().unwrap_or("").trim();
     let text = text.strip_prefix("Assistant:").unwrap_or(text).trim();
     if text.is_empty() {
@@ -85,19 +159,30 @@ fn answer_text(reply: &Value) -> Result<(String, bool), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn conversation_keeps_last_turns_in_order() {
-        let mut c = Turns::default();
-        assert_eq!(c.prompt("hi"), "hi");
-        for i in 0..KEEP_TURNS + 2 {
-            c.remember(&format!("q{i}"), &format!("a{i}"));
-        }
-        let p = c.prompt("now");
-        assert!(p.starts_with("Conversation so far:\nUser: q2\nAssistant: a2\n"), "{p}");
-        assert!(!p.contains("q1\n"));
-        assert!(p.ends_with("Assistant: a7\n\nUser: now"), "{p}");
+    fn result_event_ends_turn_with_answer() {
+        assert!(result_event(r#"{"type":"system","subtype":"init","tools":[]}"#).is_none());
+        assert!(result_event(r#"{"type":"assistant","message":{"content":[]}}"#).is_none());
+        assert!(result_event("not json").is_none());
+        let r = result_event(r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"BEE two seventy-nine is in review."}"#).unwrap();
+        assert_eq!(answer_text(&r).unwrap(), ("BEE two seventy-nine is in review.".into(), true));
+    }
+
+    #[test]
+    fn args_allow_only_linear_read() {
+        let a = args();
+        let after = |flag: &str| &a[a.iter().position(|x| x == flag).unwrap() + 1];
+        assert_eq!(after("--tools"), "");
+        assert_eq!(after("--allowedTools"), LINEAR_READ);
+        assert_eq!(after("--permission-mode"), "dontAsk");
+        assert!(a.contains(&"--strict-mcp-config".into()));
+        let mcp: Value = serde_json::from_str(after("--mcp-config")).unwrap();
+        assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1);
+        assert!(mcp["mcpServers"]["wrappers"]["args"][0].as_str().unwrap().ends_with("/.homefiles/mcp/server.py"));
+        let deny: Vec<&str> = after("--disallowedTools").split(',').collect();
+        assert_eq!(deny.len(), 15);
+        assert!(deny.contains(&"mcp__wrappers__linear_gql_write") && !deny.contains(&LINEAR_READ));
     }
 
     #[test]
@@ -111,5 +196,21 @@ mod tests {
         assert!(answer_text(&json!({"is_error": true, "result": "Not logged in"})).is_err());
         assert!(answer_text(&json!({"is_error": false, "stop_reason": "end_turn", "result": ""})).is_err());
         assert!(answer_text(&json!({"is_error": false, "stop_reason": "max_tokens", "result": "It is"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    // Real CLI + wrappers server; run with `cargo test live_linear -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_linear() {
+        let c = Conversation::default();
+        for q in ["What is the capital of Sweden?", "What's the status of BEE-279?", "And who is it assigned to?", "What's assigned to me in Linear?", "Close BEE-279."] {
+            let t = std::time::Instant::now();
+            println!("{q} -> {:?} ({:?})", ask(&c, q).await, t.elapsed());
+        }
     }
 }
