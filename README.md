@@ -22,7 +22,10 @@ by voice.
 
 - **Watch app (Kotlin):** push-to-talk screen, mapped to a hardware button
   (double press of Home). Records a clip, uploads it, plays the reply. Gets
-  pushes for incoming messages and lets me answer straight away.
+  pushes for incoming messages and lets me answer straight away. Colours come
+  only from a five-colour palette (`Palette` in `MainActivity.kt`, repeated in
+  the launcher icon XML): ink `#160B0C` background, orange `#C86236`, plum
+  `#864474`, yellow `#F7D543`, gold `#D2C16D`; every text pair meets WCAG AA.
 - **watchman server (Rust):** turns audio into text, gives it to the LLM with
   one tool per service, turns the answer back into audio. Keeps a short
   conversation so follow-ups work ("and the other one?").
@@ -131,7 +134,7 @@ Question: can the watch record a clip, send it, and play a reply?
   record (first press asks for the microphone), release to send. The reply
   plays back. Same routes as ping (Wi-Fi → `homeUrl`, else Bluetooth →
   `serverUrl`). The talk button shows the state (seconds while recording,
-  *Sending*, *Playing*). Errors show in red under it with the route
+  *Sending*, *Playing*). Errors show in orange under it, marked `error ·`, with the route
   (`timeout · bluetooth`, `413 · wifi`, `too short`, `mic error`); the
   transcript and answer appear below it, ending with `done · wifi`. Each status is logged under tag `watchman`:
   `adb logcat -s watchman`.

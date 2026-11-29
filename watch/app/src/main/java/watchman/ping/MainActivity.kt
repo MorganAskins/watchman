@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -66,6 +67,7 @@ import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.ColorScheme
 import androidx.wear.compose.material3.CompactButton
 import androidx.wear.compose.material3.MaterialTheme
+import androidx.wear.compose.material3.ProgressIndicatorDefaults
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.SurfaceTransformation
 import androidx.wear.compose.material3.Text
@@ -100,27 +102,52 @@ private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30
 // The activity is exported (launcher), so an id extra from another app is untrusted.
 internal val MESSAGE_ID = Regex("[0-9a-f]{32}")
 
-// Warm amber on true black: OLED-friendly, and nothing like the default Wear purple.
+// The owner's palette: the only colours in the app, aside from blends of them. The launcher icon XML repeats them.
+private object Palette {
+    val Ink = Color(0xFF160B0C)
+    val Orange = Color(0xFFC86236)
+    val Plum = Color(0xFF864474)
+    val Yellow = Color(0xFFF7D543)
+    val Gold = Color(0xFFD2C16D)
+}
+
+private fun plumOnInk(alpha: Float) = Palette.Plum.copy(alpha = alpha).compositeOver(Palette.Ink)
+
+// Plain plum is 2.84:1 on ink; lifted with gold to 4:1 so the sending ring and border clear 3:1.
+private val PlumLight = Palette.Gold.copy(alpha = 0.25f).compositeOver(Palette.Plum)
+
+// Ink background. Yellow records and labels, orange is the idle button and errors, plum is sending and playing,
+// gold is secondary text. Every rendered pair passes WCAG AA.
 private val WatchmanColors = ColorScheme(
-    primary = Color(0xFFFFB13D),
-    primaryDim = Color(0xFFD9952F),
-    primaryContainer = Color(0xFF4A2F00),
-    onPrimary = Color(0xFF2B1A00),
-    onPrimaryContainer = Color(0xFFFFD8A1),
-    surfaceContainerLow = Color(0xFF151412),
-    surfaceContainer = Color(0xFF1F1D1A),
-    surfaceContainerHigh = Color(0xFF2B2824),
-    onSurface = Color(0xFFF3EEE7),
-    onSurfaceVariant = Color(0xFFBDB4A8),
-    outline = Color(0xFF857C70),
-    outlineVariant = Color(0xFF4A443C),
-    background = Color.Black,
-    onBackground = Color(0xFFF3EEE7),
-    error = Color(0xFFFF6B81),
-    errorDim = Color(0xFFD95A6C),
-    errorContainer = Color(0xFF5C1622),
-    onError = Color(0xFF3D0010),
-    onErrorContainer = Color(0xFFFFD9DE),
+    primary = Palette.Yellow,
+    primaryDim = Palette.Gold,
+    primaryContainer = Palette.Plum,
+    onPrimary = Palette.Ink,
+    onPrimaryContainer = Palette.Yellow,
+    secondary = Palette.Orange,
+    secondaryDim = Palette.Orange,
+    secondaryContainer = Palette.Plum,
+    onSecondary = Palette.Ink,
+    onSecondaryContainer = Palette.Yellow,
+    tertiary = PlumLight,
+    tertiaryDim = PlumLight,
+    tertiaryContainer = Palette.Plum,
+    onTertiary = Palette.Ink,
+    onTertiaryContainer = Palette.Yellow,
+    surfaceContainerLow = plumOnInk(0.15f),
+    surfaceContainer = plumOnInk(0.25f),
+    surfaceContainerHigh = plumOnInk(0.35f),
+    onSurface = Palette.Yellow,
+    onSurfaceVariant = Palette.Gold,
+    outline = Palette.Gold,
+    outlineVariant = PlumLight,
+    background = Palette.Ink,
+    onBackground = Palette.Yellow,
+    error = Palette.Orange,
+    errorDim = Palette.Orange,
+    errorContainer = plumOnInk(0.35f),
+    onError = Palette.Ink,
+    onErrorContainer = Palette.Yellow,
 )
 
 class MainActivity : ComponentActivity() {
@@ -361,7 +388,7 @@ fun TalkScreen(vm: TalkViewModel) {
                     })
                 }
                 if (phase == Phase.Error && status.isNotEmpty()) {
-                    item { Text(status, edgeText(spec), colors.error, textAlign = TextAlign.Center, style = type.titleMedium) }
+                    item { Text("error · $status", edgeText(spec), colors.error, textAlign = TextAlign.Center, style = type.titleMedium) }
                     if (detail.isNotEmpty()) item {
                         Text(detail, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
                             style = type.bodySmall)
@@ -415,13 +442,18 @@ private fun TalkButton(phase: Phase, modifier: Modifier, touch: Modifier) {
             when (phase) {
                 is Phase.Recording -> PulseRing(colors.primary, 600)
                 Phase.Playing -> PulseRing(colors.primary.copy(alpha = 0.6f), 1800)
-                Phase.Sending -> CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 4.dp)
+                Phase.Sending -> CircularProgressIndicator(
+                    Modifier.fillMaxSize(),
+                    colors = ProgressIndicatorDefaults.colors(indicatorColor = colors.tertiary),
+                    strokeWidth = 4.dp,
+                )
                 else -> {}
             }
             val fill = when (phase) {
                 is Phase.Recording -> colors.primary
                 Phase.Sending -> colors.surfaceContainerHigh
-                else -> colors.primaryContainer
+                Phase.Playing -> colors.primaryContainer
+                else -> colors.secondary
             }
             Box(
                 Modifier.size(108.dp).clip(CircleShape).background(fill)
@@ -444,7 +476,7 @@ private fun TalkButton(phase: Phase, modifier: Modifier, touch: Modifier) {
                     }
                     Phase.Sending -> Text("Sending", color = colors.onSurface, style = type.titleMedium)
                     Phase.Playing -> Text("Playing", color = colors.onPrimaryContainer, style = type.titleMedium)
-                    else -> Text("Hold\nto talk", color = colors.primary, textAlign = TextAlign.Center,
+                    else -> Text("Hold\nto talk", color = colors.onSecondary, textAlign = TextAlign.Center,
                         style = type.titleMedium)
                 }
             }
