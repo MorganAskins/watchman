@@ -130,7 +130,7 @@ private val WatchmanColors = ColorScheme(
     onSecondary = Palette.Ink,
     onSecondaryContainer = Palette.Yellow,
     tertiary = PlumLight,
-    tertiaryDim = Palette.Plum,
+    tertiaryDim = PlumLight,
     tertiaryContainer = Palette.Plum,
     onTertiary = Palette.Ink,
     onTertiaryContainer = Palette.Yellow,
@@ -388,7 +388,7 @@ fun TalkScreen(vm: TalkViewModel) {
                     })
                 }
                 if (phase == Phase.Error && status.isNotEmpty()) {
-                    item { Text(status, edgeText(spec), colors.error, textAlign = TextAlign.Center, style = type.titleMedium) }
+                    item { Text("error · $status", edgeText(spec), colors.error, textAlign = TextAlign.Center, style = type.titleMedium) }
                     if (detail.isNotEmpty()) item {
                         Text(detail, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
                             style = type.bodySmall)
