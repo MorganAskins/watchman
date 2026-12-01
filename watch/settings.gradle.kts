@@ -12,4 +12,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "watchman-ping"
-include(":app", ":phone")
+include(":app", ":phone", ":relay")

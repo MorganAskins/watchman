@@ -6,10 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -82,16 +78,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import watchman.relay.Request
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.SocketTimeoutException
-import java.net.URL
-import java.net.URLDecoder
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -266,9 +255,8 @@ class TalkViewModel : ViewModel() {
         if (!ok) { show(Phase.Error, "too short"); fetchWaiting(context); return }
         show(Phase.Sending, "sending")
         job = viewModelScope.launch {
-            // Speech-to-text, Claude and text-to-speech all run before the first byte.
-            reply(context, "/talk") { n, u -> post(n, u, CLIP_TYPE, clipFile(context).readBytes(), 60_000) {
-                Triple(inputStream.use { it.readBytes() }, text("X-Transcript"), text("X-Answer")) } }
+            val clip = withContext(Dispatchers.IO) { clipFile(context).readBytes() }
+            reply(context, Request("POST", "/talk", mapOf("Content-Type" to CLIP_TYPE), clip))
             fetchWaiting(context)
         }
     }
@@ -278,20 +266,26 @@ class TalkViewModel : ViewModel() {
     fun message(context: Context, id: String) {
         if (recorder != null) { waiting = id; return }
         job?.cancel()
+        closeRelay() // the cancelled request's blocking read ends now, not at its timeout
         transcript = ""
         show(Phase.Sending, "fetching")
-        job = viewModelScope.launch { reply(context, "/message/$id") { n, u -> getMessage(n, u) } }
+        job = viewModelScope.launch { reply(context, Request("GET", "/message/$id", emptyMap(), ByteArray(0))) }
     }
 
     private fun fetchWaiting(context: Context) = waiting?.let { waiting = null; message(context, it) }
 
-    // Fetches path over the routed network, then plays the reply with its text on screen.
-    private suspend fun reply(context: Context, path: String, block: (Network, String) -> Triple<ByteArray, String, String>) {
-        val (route, url, reply) = withContext(Dispatchers.IO) { routed(context, path, block) }
+    // Sends req over the first route that works (see exchange), then plays the reply with its text on screen.
+    // A talk reply carries X-Transcript and X-Answer, a pushed message X-Text.
+    private suspend fun reply(context: Context, req: Request) {
+        val out = withContext(Dispatchers.IO) { exchange(context, req) }
+        val (route, url) = out.route to out.where
         try {
-            val (audio, heard, answer) = reply.getOrThrow()
-            val file = File(context.cacheDir, "reply.wav")
-            withContext(Dispatchers.IO) { file.writeBytes(audio) }
+            val resp = out.result.getOrThrow().orThrow()
+            val heard = resp.text("X-Transcript")
+            val answer = resp.text("X-Answer").ifEmpty { resp.text("X-Text") }
+            // Ogg Opus from the phone relay, WAV on the direct routes; MediaPlayer plays either.
+            val file = File(context.cacheDir, if (resp.header("Content-Type").orEmpty().startsWith("audio/ogg")) "reply.ogg" else "reply.wav")
+            withContext(Dispatchers.IO) { file.writeBytes(resp.body) }
             transcript = if (heard.isBlank()) "" else "“$heard”"
             show(Phase.Playing, "playing", answer)
             play(file)
@@ -314,10 +308,10 @@ class TalkViewModel : ViewModel() {
             "recording" -> show(Phase.Recording(SystemClock.elapsedRealtime()), "recording")
             "sending" -> show(Phase.Sending, "sending")
             "playing" -> { transcript = heard; show(Phase.Playing, "playing", answer) }
-            "answer" -> { transcript = heard; show(Phase.Done, "done · wifi", answer) }
+            "answer" -> { transcript = heard; show(Phase.Done, "done · phone", answer) }
             "error" -> show(Phase.Error, "timeout · bluetooth",
                 "${BuildConfig.SERVER_URL}/talk\njava.net.SocketTimeoutException: timeout")
-            "ping" -> pingResult = Triple(true, "200 ok · wifi", "${BuildConfig.HOME_URL}/ping")
+            "ping" -> pingResult = Triple(true, "200 pong · phone", "via phone Pixel/ping")
         }
     }
 
@@ -494,139 +488,5 @@ private fun PulseRing(color: Color, periodMs: Int) {
     Canvas(Modifier.fillMaxSize()) {
         drawCircle(color.copy(alpha = color.alpha * (1 - 0.7f * t)), radius = (57 + 6 * t).dp.toPx(),
             style = Stroke(4.dp.toPx()))
-    }
-}
-
-private class NoBluetoothLink : Exception("no Bluetooth network within 10s; is the phone connected?")
-
-private class HttpError(val code: Int, body: String, val text: String = "") : IOException("HTTP $code $body")
-
-// Picks the route and runs block on it: route name, full URL, and the result or failure.
-// On Wi-Fi, call the LAN address over Wi-Fi: the Bluetooth proxy connects but never answers then.
-// Otherwise force the phone's Bluetooth proxy, the only path to the tailnet host.
-private fun <T> routed(context: Context, path: String, block: (Network, String) -> T): Triple<String, String, Result<T>> {
-    val cm = context.getSystemService(ConnectivityManager::class.java)
-    // Any connected Wi-Fi, not only the default: with the phone near, Wear keeps the Bluetooth proxy as the
-    // default network while Wi-Fi is also up, and the tailnet route through the phone may be down.
-    @Suppress("DEPRECATION")
-    val wifi = cm.allNetworks.firstOrNull {
-        cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    }
-    val (route, url) = if (wifi != null) "wifi" to homeUrl(context) + path else "bluetooth" to serverUrl(context) + path
-    token = watchToken(context)
-    val result = runCatching { if (wifi != null) block(wifi, url) else viaBluetooth(cm) { block(it, url) } }
-    return Triple(route, url, result)
-}
-
-// Sent as a bearer on every request when the phone set one (the server doesn't check it yet: TODO step 5).
-@Volatile private var token = ""
-
-private fun open(network: Network, url: String): HttpURLConnection {
-    val conn = network.openConnection(URL(url)) as HttpURLConnection
-    if (token.isNotEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
-    return conn
-}
-
-private fun errorStatus(e: Throwable) = when (e) {
-    is NoBluetoothLink, is TimeoutException -> "no Bluetooth link"
-    is SocketTimeoutException -> "timeout"
-    is HttpError -> "${e.code}"
-    else -> e.javaClass.simpleName
-}
-
-private fun errorDetail(url: String, e: Throwable) = "$url\n$e" + (e.cause?.let { "\ncause: $it" } ?: "")
-
-// ok, status, detail
-private fun pingServer(context: Context): Triple<Boolean, String, String> {
-    val (route, url, result) = routed(context, "/ping", ::get)
-    return result.fold({ Triple(it.substringBefore(' ').toIntOrNull() in 200..299, "$it · $route", url) }, { Triple(false, "${errorStatus(it)} · $route", errorDetail(url, it)) })
-}
-
-private fun get(network: Network, url: String): String {
-    val conn = open(network, url)
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 10_000
-    try {
-        val stream = if (conn.responseCode < 400) conn.inputStream else conn.errorStream
-        return "${conn.responseCode} ${stream?.bufferedReader()?.readText().orEmpty().trim()}"
-    } finally {
-        conn.disconnect()
-    }
-}
-
-// POSTs body; runs read on a 2xx response, else throws HttpError.
-private fun <T> post(network: Network, url: String, type: String, body: ByteArray, readMs: Int,
-                     read: HttpURLConnection.() -> T): T {
-    val conn = open(network, url)
-    conn.connectTimeout = 10_000
-    conn.readTimeout = readMs
-    try {
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", type)
-        conn.setFixedLengthStreamingMode(body.size)
-        conn.outputStream.use { it.write(body) }
-        conn.check()
-        return conn.read()
-    } finally {
-        conn.disconnect()
-    }
-}
-
-// Throws HttpError on a non-2xx status; the server's reason is one short line, so cap anything else (e.g. a proxy's HTML page).
-private fun HttpURLConnection.check(text: String = "") {
-    if (responseCode !in 200..299)
-        throw HttpError(responseCode, errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().trim().take(300), text)
-}
-
-// The server percent-encodes texts in headers (ASCII only).
-private fun HttpURLConnection.text(name: String) = URLDecoder.decode(getHeaderField(name).orEmpty(), "UTF-8")
-
-// GETs a pushed message: WAV, no transcript, and the text from X-Text.
-private fun getMessage(network: Network, url: String): Triple<ByteArray, String, String> {
-    val conn = open(network, url)
-    conn.connectTimeout = 10_000
-    conn.readTimeout = 30_000 // Piper runs before the first byte
-    try {
-        val text = conn.text("X-Text") // before check(): a TTS failure (500) still carries the text
-        conn.check(text)
-        return Triple(conn.inputStream.use { it.readBytes() }, "", text)
-    } finally {
-        conn.disconnect()
-    }
-}
-
-// Sends the push token to the server over the routed network. Blocking: call off the main thread.
-// Retries with backoff (2, 4, 8 s): at app start the link to the server is often not up yet.
-fun registerDevice(context: Context, token: String) {
-    for (attempt in 1..4) {
-        val (route, url, r) = routed(context, "/device") { n, u -> post(n, u, "application/json", JSONObject().put("token", token).toString().toByteArray(), 10_000) {} }
-        r.onSuccess { Log.i(TAG, "device registered · $route"); return }
-        r.onFailure { Log.w(TAG, "device: attempt $attempt failed: ${errorStatus(it)} · $route\n${errorDetail(url, it)}") }
-        if (attempt < 4) Thread.sleep(1000L shl attempt)
-    }
-    Log.e(TAG, "device: not registered, gave up after 4 attempts")
-}
-
-private fun <T> viaBluetooth(cm: ConnectivityManager, block: (Network) -> T): T {
-    val request = NetworkRequest.Builder()
-        .addTransportType(NetworkCapabilities.TRANSPORT_BLUETOOTH)
-        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        .apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM)
-                removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
-        }
-        .build()
-    val found = CompletableFuture<Network?>()
-    val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { found.complete(network) } // repeats are no-ops
-        override fun onUnavailable() { found.complete(null) }
-    }
-    cm.requestNetwork(request, callback, 10_000)
-    try {
-        // 15s > the 10s request timeout: a safety net if onUnavailable never fires.
-        return block(found.get(15, TimeUnit.SECONDS) ?: throw NoBluetoothLink())
-    } finally {
-        cm.unregisterNetworkCallback(callback) // safe after a timeout, per docs
     }
 }
