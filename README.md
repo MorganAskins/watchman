@@ -36,14 +36,15 @@ by voice.
 ## API (first cut)
 
 - `POST /talk`: audio clip from the watch → reply audio (WAV); transcript and answer in the
-  `X-Transcript` / `X-Answer` headers (percent-encoded UTF-8), stage times in `Server-Timing`
+  `X-Transcript` / `X-Answer` headers (percent-encoded UTF-8), stage times in `Server-Timing`.
+  `Accept: audio/ogg` → Ogg Opus instead (mono 24 kbps, an `encode` stage in `Server-Timing`); WAV if encoding fails
 - `POST /prompt`: from a service: `{ service, message, choices?, callback, ttl }`
   → watchman speaks it on the watch; the answer goes to `callback`
 - `POST /notify`: from a service (bearer `WATCHMAN_NOTIFY_TOKEN`): `{ "text" }` (1–1000 characters)
   → `{ "id" }` after a push to the watch. 401 bad token, 400 bad body, 413 over 16 KiB, 503 push not
   configured, 409 no device registered, 500 device token unreadable, 502 push failed (body names the FCM
   error, e.g. `UNREGISTERED`); a failed push forgets the message
-- `GET /message/{id}`: a pushed message as speech (WAV), its text in `X-Text` (percent-encoded); 404 unknown id.
+- `GET /message/{id}`: a pushed message as speech (WAV, or Ogg Opus on `Accept: audio/ogg`), its text in `X-Text` (percent-encoded); 404 unknown id.
   Speech made once: pre-warmed right after the push, then cached with the message
 - `POST /device`: the watch registers its push token, `{ "token" }` (unauthenticated for now)
 - `GET /config` / `PUT /config` (bearer `WATCHMAN_ADMIN_TOKEN`): runtime settings, see *Companion phone app*
@@ -106,7 +107,8 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    - (b) Watch Wi-Fi **on**: times out. Wi-Fi is the default network and the
      watch has no Tailscale, so it can't reach `100.64.0.1`.
 
-   **Routes:** the app picks one by the watch's active network.
+   **Routes:** since the phone relay (see *Phone relay*), the phone app comes first when it is nearby;
+   these direct routes are the fallback. The app picks one by the watch's active network.
    - **Wi-Fi** (any connected network has `TRANSPORT_WIFI`, default or not): calls the home-LAN URL
      (`homeUrl`, default `http://192.168.1.10:8080`) bound to that Wi-Fi
      network. Needed because with Wi-Fi on, the Bluetooth proxy route opens a
@@ -295,3 +297,43 @@ adb -s <phone-serial> install -r watch/phone/build/outputs/apk/debug/phone-debug
 adb -s <watch-ip>:<port> install -r watch/app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## Phone relay (watch ↔ phone ↔ server)
+
+The watch's default route. Its requests (ping, talk, device registration, pushed messages) go to the phone app over
+the Wearable Data Layer; the phone forwards them to the server and sends the reply back.
+
+- **Watch:** finds a phone with the app (capability `watchman_relay`, `CapabilityClient`, reachable and *nearby*:
+  a phone reached only through Google's cloud is skipped, so audio stays off third-party relays). It opens a
+  `ChannelClient` channel at `/watchman/relay`, writes one request and reads one reply (length-prefixed frames,
+  `watch/relay`; channels rather than `MessageClient`, whose messages are capped near 100 KB). The route label is
+  `phone` (`200 pong · phone`, `done · phone`, `timeout · phone`).
+- **Fallback:** no nearby phone, no channel, or the phone reached no server URL → the direct route as before
+  (`wifi`, else `bluetooth`), and Ping's detail says why the phone was skipped. A talk that already reached the
+  phone is not sent again (it may have been answered); ping, device and message fetches are.
+- **Phone:** `RelayService` (a `WearableListenerService`, started by Play Services, so the app need not be open)
+  forwards to the Server tab's tailnet URL, then the home-LAN URL if that one can't connect. Only the watch's own
+  requests are relayed (`GET /ping`, `POST /talk`, `POST /device`, `GET /message/{id}`); the watch's token passes
+  through, the phone's admin token is never sent. The Status tab shows the last relayed request.
+- **Bandwidth:** relayed talks and messages ask for Ogg Opus (`Accept: audio/ogg`): ~3 kB per second of speech
+  instead of ~44 kB for Piper's WAV (measured on a 5 s test tone with this machine's ffmpeg: 221 kB → 21 kB).
+  Android's `MediaPlayer` plays Ogg Opus (Android 5+); the direct routes still get WAV.
+- **Timeouts:** the phone waits for the server as the watch did (talk 60 s, message 30 s, else 10 s); the watch
+  waits 15 s more for the phone, then closes the channel (`timeout · phone`).
+
+**Verified so far:** both apps build; `./gradlew :relay:testDebugUnitTest` (frames, path allow-list, route
+order, no re-sent talk) and `cargo test` (Ogg/WAV choice) pass. **Not yet run on the phone or watch**: see TODO.md.
+Untested risks: whether Doze or battery optimisation delays the phone app's network access when it is woken in
+the background (if so: Settings → Apps → Watchman → Battery → *Unrestricted*), and channel behaviour on a weak link.
+
+**Install for the relay** (from the machine whose debug key signed the installed watch app, or reinstall both):
+```sh
+cd watch
+JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew assembleDebug   # both APKs, same debug key
+adb -s <phone-serial> install -r phone/build/outputs/apk/debug/phone-debug.apk
+adb -s <watch-ip>:<port> install -r app/build/outputs/apk/debug/app-debug.apk
+```
+Then on the phone: Tailscale connected; open Watchman once; *Server* tab → tailnet URL, home-LAN URL, admin
+token → *Save and test* (`saved · connected … · tailnet`). On the watch: open Watchman, tap *Ping* →
+`200 pong · phone`. The phone's *Status* tab then shows `GET /ping · 200 · … ms · tailnet`.
+Rollback: `git revert` the relay commits and reinstall both APKs; the server change is backwards compatible
+(clients that don't send `Accept: audio/ogg` get WAV as before).

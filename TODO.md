@@ -68,3 +68,14 @@
 - [ ] Later: update the watch/server software from the phone
 - [ ] Later: push new watch APKs from the phone
 
+## 7. Phone relay (watch ↔ phone ↔ server)
+- [x] Server: Ogg Opus reply on `Accept: audio/ogg` (`/talk`, `/message/{id}`), WAV otherwise
+- [x] Shared `watch/relay` module: channel frames, allow-list, route order (unit tests)
+- [x] Phone: `RelayService` forwards the watch's requests (tailnet, then home LAN); Status tab shows the last one
+- [x] Watch: phone route first (nearby phone with the app), falls back to Wi-Fi/Bluetooth direct routes
+- [ ] Confirm on the watch: Ping shows `200 pong · phone` with the phone app closed (owner)
+- [ ] Confirm: talk over the phone route; reply plays (Ogg Opus) with transcript and answer; time it against `wifi` (owner)
+- [ ] Confirm: tap a pushed message with the phone near → plays via `phone` (owner)
+- [ ] Confirm: phone Bluetooth off → Ping falls back to `wifi` and says why (owner)
+- [ ] Check: phone idle for an hour (Doze) → does the relay still answer, or does it need *Unrestricted* battery?
+
