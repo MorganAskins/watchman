@@ -9,13 +9,13 @@ import android.os.Build
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.CapabilityClient
-import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
 import org.json.JSONObject
 import watchman.relay.OGG_FIRST
 import watchman.relay.RELAY_CAPABILITY
 import watchman.relay.RELAY_PATH
+import watchman.relay.RelayCall
 import watchman.relay.Request
 import watchman.relay.Response
 import watchman.relay.Route
@@ -52,6 +52,9 @@ private class NoBluetoothLink : Exception("no Bluetooth network within 10s; is t
 // The relay failed before the request reached the server (no channel, or the phone reached no server URL).
 private class NotDelivered(cause: Throwable) : IOException("phone relay: $cause", cause)
 
+// closeRelay() ended the request: no fallback, nobody is waiting for it.
+private class RelayCancelled : IOException("phone relay cancelled")
+
 internal class HttpError(val code: Int, body: String, val text: String = "") : IOException("HTTP $code $body")
 
 // route label, where it went (URL, or the phone), the result; fellBack: why the phone route was skipped, if it was.
@@ -83,7 +86,8 @@ internal fun exchange(context: Context, req: Request): Outcome {
             val where = "via phone ${phone!!.displayName}${r.path}"
             val result = runCatching { relay(context, phone.id, r) }
             val failure = result.exceptionOrNull()
-            if (failure == null || !mayFallBack(r.method, r.path, delivered = failure !is NotDelivered))
+            if (failure == null ||
+                !mayFallBack(r.method, r.path, delivered = failure !is NotDelivered, cancelled = failure is RelayCancelled))
                 return Outcome(route.label, where, result)
             skipped = "phone: ${errorStatus(failure)}: ${failure.message}"
             Log.w(TAG, "relay: ${r.method} ${r.path} falls back: $failure")
@@ -105,12 +109,13 @@ private fun nearbyPhone(context: Context): Node? =
     Tasks.await(Wearable.getCapabilityClient(context).getCapability(RELAY_CAPABILITY, CapabilityClient.FILTER_REACHABLE),
         5, TimeUnit.SECONDS).nodes.firstOrNull { it.isNearby }
 
-// The open relay channel, so a cancelled request (closeRelay) can end it at once.
-private val inFlight = AtomicReference<Pair<ChannelClient, ChannelClient.Channel>?>(null)
+// The relay request in flight, from before its channel opens, so a cancel (closeRelay) can end it at once.
+private val inFlight = AtomicReference<RelayCall?>(null)
 
-// Closes the relay channel in flight, if any: its read then fails and the phone stops waiting on the watch.
+// Cancels the relay request in flight, if any: an open channel is closed (its read fails), one still opening is
+// closed when it opens, and the request does not fall back to a direct route. The next request may use the phone.
 internal fun closeRelay() {
-    inFlight.getAndSet(null)?.let { (cc, channel) -> cc.close(channel) }
+    inFlight.getAndSet(null)?.cancel()
 }
 
 private val watchdog = Executors.newSingleThreadScheduledExecutor { Thread(it, "relay-watchdog").apply { isDaemon = true } }
@@ -118,19 +123,21 @@ private val watchdog = Executors.newSingleThreadScheduledExecutor { Thread(it, "
 // One request and its reply over a channel to the phone app (watchman.relay has the frames).
 private fun relay(context: Context, node: String, req: Request): Response {
     val cc = Wearable.getChannelClient(context)
+    val call = RelayCall()
+    inFlight.set(call)
     val channel = try {
         Tasks.await(cc.openChannel(node, RELAY_PATH), 10, TimeUnit.SECONDS)
     } catch (e: Exception) {
-        throw NotDelivered(e)
+        inFlight.compareAndSet(call, null)
+        throw if (call.cancelled) RelayCancelled() else NotDelivered(e)
     }
-    val open = cc to channel
-    inFlight.set(open)
     var timer: ScheduledFuture<*>? = null
     try {
+        if (!call.attach { cc.close(channel) }) throw RelayCancelled()
         try {
             writeRequest(Tasks.await(cc.getOutputStream(channel), 10, TimeUnit.SECONDS), req.withAccept())
         } catch (e: Exception) {
-            throw NotDelivered(e)
+            throw if (call.cancelled) RelayCancelled() else NotDelivered(e)
         }
         // Channel reads have no timeout of their own: closing the channel ends a read that waits too long.
         // Started once the request is written, so a slow clip upload doesn't eat into the server's time.
@@ -140,6 +147,7 @@ private fun relay(context: Context, node: String, req: Request): Response {
         val resp = try {
             readResponse(Tasks.await(cc.getInputStream(channel), 10, TimeUnit.SECONDS))
         } catch (e: Exception) {
+            if (call.cancelled) throw RelayCancelled()
             if (timedOut.get() || e is TimeoutException) throw SocketTimeoutException("no reply from the phone in ${waitMs / 1000} s")
             throw e
         }
@@ -147,7 +155,7 @@ private fun relay(context: Context, node: String, req: Request): Response {
         return resp
     } finally {
         timer?.cancel(false)
-        inFlight.compareAndSet(open, null) // same object: AtomicReference compares by identity
+        inFlight.compareAndSet(call, null)
         cc.close(channel)
     }
 }

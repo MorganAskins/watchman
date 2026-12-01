@@ -41,13 +41,18 @@ class RelayService : WearableListenerService() {
         val start = SystemClock.elapsedRealtime()
         var what = "?"
         try {
-            val (resp, route) = try {
-                val req = readRequest(Tasks.await(cc.getInputStream(channel), 10, TimeUnit.SECONDS))
-                what = "${req.method} ${req.path}"
-                if (relayable(req.method, req.path)) forward(connectionPrefs(this), req)
-                else Response(UNREACHABLE, emptyMap(), "phone does not relay $what".toByteArray()) to "refused"
-            } catch (e: IOException) { // a bad or cut-off frame: nothing was sent to the server
-                Response(UNREACHABLE, emptyMap(), "phone could not read the request: $e".toByteArray()) to "refused"
+            // Any failure to receive the request (no stream in time, a bad or cut-off frame) means nothing reached the
+            // server: UNREACHABLE, so the watch retries on its direct route. Only reading is covered; forward() reports its own.
+            val req = try {
+                readRequest(Tasks.await(cc.getInputStream(channel), 10, TimeUnit.SECONDS))
+            } catch (e: Exception) {
+                null.also { what = "unreadable request ($e)" }
+            }
+            if (req != null) what = "${req.method} ${req.path}"
+            val (resp, route) = when {
+                req == null -> Response(UNREACHABLE, emptyMap(), "phone could not read the request: $what".toByteArray()) to "refused"
+                relayable(req.method, req.path) -> forward(connectionPrefs(this), req)
+                else -> Response(UNREACHABLE, emptyMap(), "phone does not relay $what".toByteArray()) to "refused"
             }
             Tasks.await(cc.getOutputStream(channel), 10, TimeUnit.SECONDS).use { writeResponse(it, resp) }
             record(this, "$what · ${if (resp.code == UNREACHABLE) "unreachable" else resp.code} · ${SystemClock.elapsedRealtime() - start} ms · $route")

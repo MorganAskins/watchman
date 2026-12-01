@@ -91,6 +91,31 @@ class RelayTest {
         assertTrue(mayFallBack("POST", "/device", delivered = true))
     }
 
+    @Test fun cancelledRequestsNeverFallBack() {
+        // Abandoned by the user: no direct-route retry, so no server turn for a question nobody will hear.
+        assertFalse(mayFallBack("POST", "/talk", delivered = false, cancelled = true))
+        assertFalse(mayFallBack("GET", "/message/0123456789abcdef0123456789abcdef", delivered = true, cancelled = true))
+        assertFalse(mayFallBack("GET", "/ping", delivered = false, cancelled = true))
+    }
+
+    @Test fun cancelBeforeTheChannelOpensIsRemembered() {
+        val call = RelayCall()
+        call.cancel()                        // tapped while openChannel was still pending
+        var closed = false
+        assertFalse(call.attach { closed = true }) // the channel that opens afterwards is refused...
+        assertTrue(closed)                   // ...and closed at once
+    }
+
+    @Test fun cancelAfterTheChannelOpensClosesIt() {
+        val call = RelayCall()
+        var closed = 0
+        assertTrue(call.attach { closed++ })
+        call.cancel()
+        call.cancel()
+        assertEquals(1, closed)
+        assertTrue(call.cancelled)
+    }
+
     @Test fun timeoutsMatchTheServerStages() {
         assertEquals(60_000, readTimeoutMs("/talk"))
         assertEquals(30_000, readTimeoutMs("/message/0123456789abcdef0123456789abcdef"))

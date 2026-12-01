@@ -106,5 +106,29 @@ enum class Route(val label: String) { PHONE("phone"), WIFI("wifi"), BLUETOOTH("b
 fun routes(phoneNearby: Boolean, wifi: Boolean): List<Route> =
     listOfNotNull(Route.PHONE.takeIf { phoneNearby }, if (wifi) Route.WIFI else Route.BLUETOOTH)
 
-/** After a failed relay: a talk that reached the phone may already be answered, so it is not sent twice. */
-fun mayFallBack(method: String, path: String, delivered: Boolean) = !delivered || !(method == "POST" && path == "/talk")
+/** After a failed relay: a talk that reached the phone may already be answered, so it is not sent twice.
+ *  A cancelled request is never retried: nobody is waiting for it. */
+fun mayFallBack(method: String, path: String, delivered: Boolean, cancelled: Boolean = false) =
+    !cancelled && (!delivered || !(method == "POST" && path == "/talk"))
+
+/** One relayed request, cancellable from its first moment: a cancel before the channel opens is kept, and the
+ *  channel is closed as soon as it is attached. Thread-safe. */
+class RelayCall {
+    private var close: (() -> Unit)? = null
+    var cancelled = false
+        @Synchronized get
+        private set
+
+    /** Hands over the open channel's close; false (and closed at once) if the call was already cancelled. */
+    @Synchronized fun attach(close: () -> Unit): Boolean {
+        if (cancelled) { close(); return false }
+        this.close = close
+        return true
+    }
+
+    @Synchronized fun cancel() {
+        if (cancelled) return
+        cancelled = true
+        close?.invoke()
+    }
+}
