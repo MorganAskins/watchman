@@ -7,7 +7,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path as UrlPath, State},
-    http::{HeaderMap, HeaderName, StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}},
+    http::{HeaderMap, HeaderName, StatusCode, header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE}},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -92,7 +92,7 @@ fn data_dir() -> PathBuf {
 
 // Clip → speech-to-text → Claude → text-to-speech → WAV reply.
 // Transcript and answer go back percent-encoded in X-Transcript / X-Answer, stage times in Server-Timing.
-async fn talk(State(s): State<AppState>, body: Bytes) -> Response {
+async fn talk(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if body.is_empty() {
         return (StatusCode::BAD_REQUEST, "empty clip").into_response();
     }
@@ -114,7 +114,7 @@ async fn talk(State(s): State<AppState>, body: Bytes) -> Response {
     println!("talk: saved {} ({} bytes)", clip.display(), body.len());
     let tmp = TempFiles([dir.join(format!("clip-{nanos}.wav")), dir.join(format!("reply-{nanos}.wav"))]);
     tokio::task::spawn_blocking(move || prune(&dir, KEEP_CLIPS));
-    answer(&s, &clip, &tmp.0[0], &tmp.0[1]).await
+    answer(&s, &clip, &tmp.0[0], &tmp.0[1], wants_ogg(&headers)).await
 }
 
 // Deleted on drop, so they go even when the client hangs up mid-request and the handler is dropped.
@@ -245,19 +245,49 @@ async fn notify(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
 }
 
 // The id is the capability. Kept until pruned (last 50), so a failed fetch can be retried; the WAV is made once.
-async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
+async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>, req: HeaderMap) -> Response {
     let Some((text, wav)) = recall(&s, &id) else { return (StatusCode::NOT_FOUND, "no such message").into_response() };
     let voice = s.config.lock().await.voice.clone();
     let audio = wav.get_or_try_init(|| speak(&s.dir, &text, &voice)).await;
     let mut headers = vec![(HeaderName::from_static("x-text"), pct(&cap(&text, ANSWER_HEADER_CHARS)))];
     match audio {
         Ok(audio) => {
-            headers.push((CONTENT_TYPE, "audio/wav".into()));
-            (headers_map(headers), audio.clone()).into_response()
+            let (audio, kind) = if wants_ogg(&req) { encode(&s.dir, audio.clone()).await } else { (audio.clone(), "audio/wav") };
+            headers.push((CONTENT_TYPE, kind.into()));
+            (headers_map(headers), audio).into_response()
         }
         Err(e) => {
             eprintln!("message: tts failed: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, headers_map(headers), format!("tts failed: {e}\n")).into_response()
+        }
+    }
+}
+
+// True when the client lists audio/ogg in Accept (q above 0): the phone relay asks for it to spare Bluetooth.
+// Clients that don't ask (curl, the watch's direct routes) keep getting WAV.
+fn wants_ogg(headers: &HeaderMap) -> bool {
+    headers.get_all(ACCEPT).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        parts.next().is_some_and(|t| t.eq_ignore_ascii_case("audio/ogg"))
+            && !parts.any(|p| p.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()).is_some_and(|q| q <= 0.0))
+    })
+}
+
+// WAV → Ogg Opus with its Content-Type; on failure the WAV as it was (the client plays either).
+async fn encode(dir: &Path, wav: Bytes) -> (Bytes, &'static str) {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = TempFiles([dir.join(format!("encode-{nanos}.wav")), dir.join(format!("encode-{nanos}.ogg"))]);
+    let r = async {
+        save_file(dir, &format!("encode-{nanos}.wav"), &wav).await.map_err(|e| e.to_string())?;
+        speech::to_ogg(&tmp.0[0], &tmp.0[1]).await?;
+        tokio::fs::read(&tmp.0[1]).await.map(Bytes::from).map_err(|e| e.to_string())
+    }
+    .await;
+    match r {
+        Ok(ogg) => (ogg, "audio/ogg"),
+        Err(e) => {
+            eprintln!("encode: ogg failed, sending WAV: {e}");
+            (wav, "audio/wav")
         }
     }
 }
@@ -271,7 +301,7 @@ async fn speak(dir: &Path, text: &str, voice: &str) -> Result<Bytes, String> {
     tokio::fs::read(&tmp.0[0]).await.map(Bytes::from).map_err(|e| e.to_string())
 }
 
-async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response {
+async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path, ogg: bool) -> Response {
     let cfg = s.config.lock().await.clone(); // one config for the whole request
     let start = Instant::now();
     let mut times = Vec::new();
@@ -289,7 +319,8 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response
         headers.push((HeaderName::from_static("x-answer"), pct(&cap(&answer, ANSWER_HEADER_CHARS))));
         timed(&mut times, "tts", speech::synthesize(&answer, &cfg.voice, reply)).await.map_err(|e| ("tts", e))?;
         println!("talk: heard {question:?}, answering {answer:?}");
-        tokio::fs::read(reply).await.map_err(|e| ("tts", e.to_string()))
+        let audio = Bytes::from(tokio::fs::read(reply).await.map_err(|e| ("tts", e.to_string()))?);
+        Ok(if ogg { timed(&mut times, "encode", encode(&s.dir, audio)).await } else { (audio, "audio/wav") })
     }
     .await;
     times.push(("total", start.elapsed()));
@@ -298,8 +329,8 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path) -> Response
     *s.last_talk.lock().await = Some((Instant::now(), timing.clone()));
     headers.push((HeaderName::from_static("server-timing"), timing));
     match result {
-        Ok(audio) => {
-            headers.push((CONTENT_TYPE, "audio/wav".into()));
+        Ok((audio, kind)) => {
+            headers.push((CONTENT_TYPE, kind.into()));
             (headers_map(headers), audio).into_response()
         }
         Err((stage, e)) => {
@@ -409,7 +440,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, http::{Request, header::CONTENT_TYPE}};
+    use axum::{body::Body, http::{Request, header::{ACCEPT, CONTENT_TYPE}}};
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -587,6 +618,67 @@ mod tests {
         assert_eq!(body, "RIFF");
     }
 
+    // A real WAV (0.1 s of 16 kHz mono silence), so ffmpeg can encode it.
+    fn silent_wav() -> Bytes {
+        let data = vec![0u8; 3200];
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&[16, 0, 0, 0, 1, 0, 1, 0]);
+        w.extend_from_slice(&16000u32.to_le_bytes());
+        w.extend_from_slice(&32000u32.to_le_bytes());
+        w.extend_from_slice(&[2, 0, 16, 0]);
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        w.extend_from_slice(&data);
+        w.into()
+    }
+
+    fn message_req(id: &str, accept: Option<&str>) -> Request<Body> {
+        let mut r = Request::get(format!("/message/{id}"));
+        if let Some(a) = accept {
+            r = r.header(ACCEPT, a);
+        }
+        r.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn accept_ogg_parsing() {
+        let h = |v: &str| HeaderMap::from_iter([(ACCEPT, v.parse().unwrap())]);
+        assert!(wants_ogg(&h("audio/ogg")));
+        assert!(wants_ogg(&h("audio/ogg, audio/wav;q=0.5")));
+        assert!(wants_ogg(&h("Audio/OGG; codecs=opus")));
+        assert!(!wants_ogg(&h("audio/wav")));
+        assert!(!wants_ogg(&h("audio/ogg;q=0")));
+        assert!(!wants_ogg(&HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn message_serves_ogg_when_accepted() {
+        let s = test_state("ogg", None, false);
+        let id = new_id().unwrap();
+        remember(&s, &id, "hi").set(silent_wav()).unwrap();
+        let (status, headers, body) = send(&s, message_req(&id, Some("audio/ogg"))).await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+        assert_eq!(status, 200);
+        assert_eq!(headers[CONTENT_TYPE], "audio/ogg");
+        assert_eq!(headers["x-text"], "hi");
+        assert!(body.starts_with("OggS"), "{:?}", &body[..body.len().min(8)]);
+    }
+
+    #[tokio::test]
+    async fn message_falls_back_to_wav_when_encoding_fails() {
+        let s = test_state("oggfail", None, false);
+        let id = new_id().unwrap();
+        remember(&s, &id, "hi").set(Bytes::from_static(b"RIFF")).unwrap(); // not a WAV ffmpeg can read
+        let (status, headers, body) = send(&s, message_req(&id, Some("audio/ogg"))).await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+        assert_eq!(status, 200);
+        assert_eq!(headers[CONTENT_TYPE], "audio/wav");
+        assert_eq!(body, "RIFF");
+    }
+
     #[tokio::test]
     async fn message_unknown_id_is_404() {
         let s = test_state("unknown", None, false);
@@ -629,7 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_put_validates_saves_and_applies() {
-        let s = test_state("config", None, false);
+        let s = test_state("config-put", None, false); // not "config": config.rs tests use watchman-config-<pid>
         let auth = Some("Bearer adm1n");
         let (status, _, body) = send(&s, config_req("GET", auth, "")).await;
         assert_eq!(status, 200);

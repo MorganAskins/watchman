@@ -67,6 +67,14 @@ pub async fn synthesize(text: &str, voice: &str, wav: &Path) -> Result<(), Strin
     run(cmd, Some(&format!("{}\n", text.replace(['\r', '\n'], " ")))).await.map(drop)
 }
 
+/// WAV → Ogg Opus, mono 24 kbps (about a tenth of Piper's WAV). Android's MediaPlayer plays it.
+pub async fn to_ogg(wav: &Path, ogg: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-loglevel", "error", "-y", "-i"]).arg(wav)
+        .args(["-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-application", "voip", "-f", "ogg"]).arg(ogg);
+    run(cmd, None).await.map(drop)
+}
+
 // Joins whisper's lines, drops non-speech markers like "[BLANK_AUDIO]" or "(wind blowing)" and silence fillers.
 fn clean_transcript(raw: &str) -> String {
     let mut depth = 0u32;
