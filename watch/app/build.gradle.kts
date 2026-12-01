@@ -1,23 +1,11 @@
-import java.net.URI
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.gms.google-services")
 }
 
-// Override with ./gradlew assembleDebug -PserverUrl=http://host:port -PhomeUrl=http://host:port
-// (a different host also needs res/xml/network_security_config.xml updated).
-// serverUrl: tailnet address, reached over the phone's Bluetooth proxy.
-// homeUrl: home-LAN address, used when the watch is on Wi-Fi.
-val serverUrl = providers.gradleProperty("serverUrl").getOrElse("http://100.64.0.1:8080").trimEnd('/')
-val homeUrl = providers.gradleProperty("homeUrl").getOrElse("http://192.168.1.10:8080").trimEnd('/')
-// Fail the build instead of a runtime CLEARTEXT error: http is allowlisted for these hosts only.
-for (url in listOf(serverUrl, homeUrl)) {
-    require(url.startsWith("https://") || URI(url).host in setOf("100.64.0.1", "192.168.1.10")) {
-        "http host of $url must be in res/xml/network_security_config.xml (and here)"
-    }
-}
+val serverUrl: String by rootProject.extra // see ../build.gradle.kts
+val homeUrl: String by rootProject.extra
 
 android {
     namespace = "watchman.ping"
@@ -32,6 +20,8 @@ android {
         buildConfigField("String", "SERVER_URL", "\"$serverUrl\"")
         buildConfigField("String", "HOME_URL", "\"$homeUrl\"")
     }
+
+    sourceSets.getByName("main").res.srcDir(rootProject.extra["nscRes"]!!)
 
     buildFeatures {
         compose = true

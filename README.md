@@ -65,7 +65,7 @@ Multiple users, wake word ("hey computer"), history browsing.
 
 Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
 
-1. **Start the server** on the server (tailnet IP `100.64.0.1`):
+1. **Start the server** (tailnet IP `100.64.0.1` in these examples):
    ```sh
    cargo build --release
    setsid nohup ./target/release/watchman > /tmp/watchman.log 2>&1 < /dev/null &
@@ -79,8 +79,8 @@ Question: can the Galaxy Watch 6 reach a server on the tailnet at all?
    cd watch
    echo "sdk.dir=$HOME/Android/Sdk" > local.properties
    JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew assembleDebug
-   # other server: ./gradlew assembleDebug -PserverUrl=http://host:port -PhomeUrl=http://host:port
-   # (a different host also needs app/src/main/res/xml/network_security_config.xml)
+   # your server: serverUrl=http://host:port and homeUrl=http://host:port in ~/.gradle/gradle.properties
+   # (kept out of git; the defaults are placeholders). Cleartext http is allowed only to those two hosts.
    ```
    APK: `watch/app/build/outputs/apk/debug/app-debug.apk`.
 3. **Enable debugging on the watch:** Settings → About watch → Software
@@ -265,7 +265,7 @@ Four tabs:
   Layer. The watch reads them each time Watchman comes forward (not while it is open) and keeps
   them while the phone is away; blank or never sent → the build's defaults (`-PserverUrl`,
   `-PhomeUrl`). The watch sends the token as a bearer; the server does not check it yet (step 5).
-  An http host other than the two defaults also needs `network_security_config.xml` in both apps.
+  An http host must be one of those two.
 
 **Server:** set `WATCHMAN_ADMIN_TOKEN` (unset → `/config` and `/status` answer 401). The config is
 saved owner-only as `$WATCHMAN_DATA/config.json`; a missing or broken file means the defaults

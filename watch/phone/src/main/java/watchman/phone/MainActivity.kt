@@ -56,9 +56,9 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
-// Defaults match the watch build's (watch/app/build.gradle.kts) and network_security_config.xml.
-private const val DEFAULT_TAILNET = "http://100.64.0.1:8080"
-private const val DEFAULT_HOME = "http://192.168.1.10:8080"
+// From the build (watch/build.gradle.kts), as for the watch.
+private val DEFAULT_TAILNET = BuildConfig.SERVER_URL
+private val DEFAULT_HOME = BuildConfig.HOME_URL
 // The watch reads this Data Layer item (watch app, Settings.kt).
 private const val WATCH_SETTINGS_PATH = "/watch-settings"
 private val MODELS = listOf("haiku", "sonnet", "opus")
@@ -315,8 +315,8 @@ private fun WatchScreen(prefs: SharedPreferences) {
     val scope = rememberCoroutineScope()
     Heading("Watch settings")
     Note("Sent to the watch over Bluetooth (Wearable Data Layer); the watch uses them the next time Watchman opens. " +
-        "Blank fields fall back to the watch build's defaults. An http host other than the default two also needs " +
-        "network_security_config.xml in the watch app.")
+        "Blank fields fall back to the watch build's defaults. An http host must be " +
+        "to be the build's serverUrl or homeUrl.")
     Field("Tailnet URL (watch on Bluetooth)", tailnet) { tailnet = it }
     Field("Home-LAN URL (watch on Wi-Fi)", home) { home = it }
     Field("Watch token (sent as bearer; not checked by the server yet)", token, secret = true) { token = it }

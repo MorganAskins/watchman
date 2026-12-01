@@ -64,7 +64,7 @@
 - [ ] Confirm: send watch settings, reopen Watchman on the watch, Ping shows the sent URL (owner)
 - [ ] Watch applies new settings while open (WearableListenerService), not only when it comes forward
 - [ ] Voice picker: list installed Piper voices instead of a text field
-- [ ] Server checks the watch's bearer token (step 5); http hosts beyond the two defaults need network_security_config
+- [ ] Server checks the watch's bearer token (step 5); http hosts beyond serverUrl/homeUrl are refused (cleartext)
 - [ ] Later: update the watch/server software from the phone
 - [ ] Later: push new watch APKs from the phone
 

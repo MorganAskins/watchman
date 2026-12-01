@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val serverUrl: String by rootProject.extra // see ../build.gradle.kts
+val homeUrl: String by rootProject.extra
+
 android {
     namespace = "watchman.phone"
     compileSdk = 37
@@ -14,10 +17,15 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1"
+        buildConfigField("String", "SERVER_URL", "\"$serverUrl\"")
+        buildConfigField("String", "HOME_URL", "\"$homeUrl\"")
     }
+
+    sourceSets.getByName("main").res.srcDir(rootProject.extra["nscRes"]!!)
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
