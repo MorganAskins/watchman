@@ -16,5 +16,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Relays the watch's requests to the server; Play Services starts it when the watch opens a channel. -->
+        <service
+            android:name=".RelayService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.CHANNEL_EVENT" />
+                <data
+                    android:host="*"
+                    android:path="/watchman/relay"
+                    android:scheme="wear" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
