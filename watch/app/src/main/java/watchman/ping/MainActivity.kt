@@ -266,6 +266,7 @@ class TalkViewModel : ViewModel() {
     fun message(context: Context, id: String) {
         if (recorder != null) { waiting = id; return }
         job?.cancel()
+        closeRelay() // the cancelled request's blocking read ends now, not at its timeout
         transcript = ""
         show(Phase.Sending, "fetching")
         job = viewModelScope.launch { reply(context, Request("GET", "/message/$id", emptyMap(), ByteArray(0))) }

@@ -317,8 +317,13 @@ the Wearable Data Layer; the phone forwards them to the server and sends the rep
 - **Bandwidth:** relayed talks and messages ask for Ogg Opus (`Accept: audio/ogg`): ~3 kB per second of speech
   instead of ~44 kB for Piper's WAV (measured on a 5 s test tone with this machine's ffmpeg: 221 kB → 21 kB).
   Android's `MediaPlayer` plays Ogg Opus (Android 5+); the direct routes still get WAV.
-- **Timeouts:** the phone waits for the server as the watch did (talk 60 s, message 30 s, else 10 s); the watch
-  waits 15 s more for the phone, then closes the channel (`timeout · phone`).
+- **Timeouts:** the phone waits for the server as the watch did (talk 60 s, message 30 s, else 10 s), after up to
+  5 s per URL to connect. From the moment its request is written, the watch waits that worst case plus 15 s, then
+  closes the channel (`timeout · phone`). The phone always answers: a refused path or bad frame counts as
+  unreachable (fallback); a server that fails mid-request comes back as 502/504.
+- **One at a time:** the phone serves relayed requests in turn (in its listener callback, so the app stays awake
+  for the network). A request made while another is in flight (a message tapped during a talk) takes the direct
+  route; tapping a message also closes the talk's channel.
 
 **Verified so far:** both apps build; `./gradlew :relay:testDebugUnitTest` (frames, path allow-list, route
 order, no re-sent talk) and `cargo test` (Ogg/WAV choice) pass. **Not yet run on the phone or watch**: see TODO.md.

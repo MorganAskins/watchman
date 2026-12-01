@@ -204,7 +204,7 @@ private fun Note(text: String) = Text(text, style = MaterialTheme.typography.bod
 @Composable
 private fun Result(text: String) {
     if (text.isNotEmpty())
-        Text(text, color = if (text.startsWith("error")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        Text(text, color = if (text.startsWith("error") || text.contains(" error · ")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
 }
 
 @Composable
@@ -233,7 +233,7 @@ private fun ConnectionScreen(prefs: SharedPreferences) {
         scope.launch {
             result = io {
                 val r = call(prefs, "GET", "/status")
-                if (r.ok) "saved · connected to ${r.url.removeSuffix("/status")} in ${r.ms} ms · ${r.route}" else r.error()
+                if (r.ok) "saved · connected to ${r.url.removeSuffix("/status")} in ${r.ms} ms · ${r.route}" else "saved · ${r.error()}"
             }
         }
     }) { Text("Save and test") }

@@ -14,7 +14,7 @@ import java.io.OutputStream
 const val RELAY_PATH = "/watchman/relay"
 /** Declared by the phone app (res/values/wear.xml) so the watch can find it. */
 const val RELAY_CAPABILITY = "watchman_relay"
-/** Response code when the phone reached no server URL at all: nothing was sent, so the watch tries its own route. */
+/** Response code when nothing reached the server (no URL connected, a refused path, a bad frame): the watch tries its own route. */
 const val UNREACHABLE = 0
 /** Accept header for relayed requests: Ogg Opus is ~10x smaller than WAV over Bluetooth; the server falls back to WAV. */
 const val OGG_FIRST = "audio/ogg, audio/wav;q=0.5"
@@ -93,6 +93,12 @@ fun readTimeoutMs(path: String) = when {
     path.startsWith("/message/") -> 30_000 // Piper runs before the first byte
     else -> 10_000
 }
+
+/** The phone's connect timeout per server URL; it tries two. */
+const val CONNECT_TIMEOUT_MS = 5_000
+
+/** How long the watch waits for the reply once its request is written: the phone's worst case, plus Bluetooth slack. */
+fun relayWaitMs(path: String) = readTimeoutMs(path) + 2L * CONNECT_TIMEOUT_MS + 15_000L
 
 enum class Route(val label: String) { PHONE("phone"), WIFI("wifi"), BLUETOOTH("bluetooth") }
 

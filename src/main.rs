@@ -47,7 +47,8 @@ struct AppState {
 }
 
 // Text and its WAV, synthesized once: by the warm-up after the push, or by the first fetch.
-type Message = (String, Arc<tokio::sync::OnceCell<Bytes>>);
+// Then its Ogg Opus (or the WAV again if encoding failed) with its Content-Type, encoded once on the first Ogg fetch.
+type Message = (String, Arc<tokio::sync::OnceCell<Bytes>>, Arc<tokio::sync::OnceCell<(Bytes, &'static str)>>);
 
 fn app() -> Router {
     app_with(state(Default::default()))
@@ -179,7 +180,7 @@ fn new_id() -> std::io::Result<String> {
 fn remember(s: &AppState, id: &str, text: &str) -> Arc<tokio::sync::OnceCell<Bytes>> {
     let wav = Arc::<tokio::sync::OnceCell<Bytes>>::default();
     let mut m = s.messages.lock().unwrap();
-    m.push_back((id.into(), (text.into(), wav.clone())));
+    m.push_back((id.into(), (text.into(), wav.clone(), Default::default())));
     if m.len() > KEEP_MESSAGES {
         m.pop_front();
     }
@@ -246,13 +247,17 @@ async fn notify(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> R
 
 // The id is the capability. Kept until pruned (last 50), so a failed fetch can be retried; the WAV is made once.
 async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>, req: HeaderMap) -> Response {
-    let Some((text, wav)) = recall(&s, &id) else { return (StatusCode::NOT_FOUND, "no such message").into_response() };
+    let Some((text, wav, ogg)) = recall(&s, &id) else { return (StatusCode::NOT_FOUND, "no such message").into_response() };
     let voice = s.config.lock().await.voice.clone();
     let audio = wav.get_or_try_init(|| speak(&s.dir, &text, &voice)).await;
     let mut headers = vec![(HeaderName::from_static("x-text"), pct(&cap(&text, ANSWER_HEADER_CHARS)))];
     match audio {
         Ok(audio) => {
-            let (audio, kind) = if wants_ogg(&req) { encode(&s.dir, audio.clone()).await } else { (audio.clone(), "audio/wav") };
+            let (audio, kind) = if wants_ogg(&req) {
+                ogg.get_or_init(|| encode(&s.dir, audio.clone())).await.clone() // retried fetches don't re-encode
+            } else {
+                (audio.clone(), "audio/wav")
+            };
             headers.push((CONTENT_TYPE, kind.into()));
             (headers_map(headers), audio).into_response()
         }
@@ -263,8 +268,8 @@ async fn message(State(s): State<AppState>, UrlPath(id): UrlPath<String>, req: H
     }
 }
 
-// True when the client lists audio/ogg in Accept (q above 0): the phone relay asks for it to spare Bluetooth.
-// Clients that don't ask (curl, the watch's direct routes) keep getting WAV.
+// True when the client lists audio/ogg in Accept with q above 0, whatever it ranks above it: listing it at all means
+// "Ogg is fine". The phone relay asks for it to spare Bluetooth; clients that don't (curl, direct routes) get WAV.
 fn wants_ogg(headers: &HeaderMap) -> bool {
     headers.get_all(ACCEPT).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|item| {
         let mut parts = item.split(';').map(str::trim);
@@ -654,8 +659,37 @@ mod tests {
         assert!(!wants_ogg(&HeaderMap::new()));
     }
 
+    // The Ogg tests need an ffmpeg with libopus; without one they say so and pass.
+    fn has_libopus() -> bool {
+        let out = std::process::Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output();
+        let ok = out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libopus"));
+        if !ok {
+            eprintln!("skipped: no ffmpeg with libopus");
+        }
+        ok
+    }
+
+    #[tokio::test]
+    async fn message_encodes_ogg_once() {
+        if !has_libopus() {
+            return;
+        }
+        let s = test_state("ogg-once", None, false);
+        let id = new_id().unwrap();
+        remember(&s, &id, "hi").set(silent_wav()).unwrap();
+        let (_, _, first) = send(&s, message_req(&id, Some("audio/ogg"))).await;
+        assert!(recall(&s, &id).unwrap().2.get().is_some(), "Ogg cached after the first fetch");
+        let (_, headers, again) = send(&s, message_req(&id, Some("audio/ogg"))).await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+        assert_eq!(headers[CONTENT_TYPE], "audio/ogg");
+        assert_eq!(first, again);
+    }
+
     #[tokio::test]
     async fn message_serves_ogg_when_accepted() {
+        if !has_libopus() {
+            return;
+        }
         let s = test_state("ogg", None, false);
         let id = new_id().unwrap();
         remember(&s, &id, "hi").set(silent_wav()).unwrap();

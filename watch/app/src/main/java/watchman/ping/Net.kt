@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
 import org.json.JSONObject
@@ -22,6 +23,7 @@ import watchman.relay.UNREACHABLE
 import watchman.relay.mayFallBack
 import watchman.relay.readResponse
 import watchman.relay.readTimeoutMs
+import watchman.relay.relayWaitMs
 import watchman.relay.routes
 import watchman.relay.writeRequest
 import java.io.IOException
@@ -33,7 +35,9 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 // How the watch reaches the server. Routes, tried in order (watchman.relay.routes):
 // 1. phone: through the phone app over the Wearable Data Layer, when a phone with the app is nearby (Bluetooth, or
@@ -65,7 +69,9 @@ internal fun exchange(context: Context, req: Request): Outcome {
     // Sent as a bearer when the phone set one (the server doesn't check it yet: TODO step 5).
     val token = watchToken(context)
     val r = if (token.isEmpty()) req else Request(req.method, req.path, req.headers + ("authorization" to "Bearer $token"), req.body)
-    val phone = try {
+    // One relayed request at a time: the phone serves them in turn, so a second one (a message tapped during a
+    // talk) would wait behind the first. It takes the direct route instead.
+    val phone = if (inFlight.get() != null) null else try {
         nearbyPhone(context)
     } catch (e: Exception) {
         Log.w(TAG, "relay: no capability info: $e")
@@ -99,6 +105,14 @@ private fun nearbyPhone(context: Context): Node? =
     Tasks.await(Wearable.getCapabilityClient(context).getCapability(RELAY_CAPABILITY, CapabilityClient.FILTER_REACHABLE),
         5, TimeUnit.SECONDS).nodes.firstOrNull { it.isNearby }
 
+// The open relay channel, so a cancelled request (closeRelay) can end it at once.
+private val inFlight = AtomicReference<Pair<ChannelClient, ChannelClient.Channel>?>(null)
+
+// Closes the relay channel in flight, if any: its read then fails and the phone stops waiting on the watch.
+internal fun closeRelay() {
+    inFlight.getAndSet(null)?.let { (cc, channel) -> cc.close(channel) }
+}
+
 private val watchdog = Executors.newSingleThreadScheduledExecutor { Thread(it, "relay-watchdog").apply { isDaemon = true } }
 
 // One request and its reply over a channel to the phone app (watchman.relay has the frames).
@@ -109,16 +123,20 @@ private fun relay(context: Context, node: String, req: Request): Response {
     } catch (e: Exception) {
         throw NotDelivered(e)
     }
-    // Channel reads have no timeout of their own: closing the channel ends a read that waits too long.
-    val waitMs = readTimeoutMs(req.path) + 15_000L // the phone's own server timeout, plus Bluetooth
-    val timedOut = AtomicBoolean(false)
-    val timer = watchdog.schedule({ timedOut.set(true); cc.close(channel) }, waitMs, TimeUnit.MILLISECONDS)
+    val open = cc to channel
+    inFlight.set(open)
+    var timer: ScheduledFuture<*>? = null
     try {
         try {
             writeRequest(Tasks.await(cc.getOutputStream(channel), 10, TimeUnit.SECONDS), req.withAccept())
         } catch (e: Exception) {
             throw NotDelivered(e)
         }
+        // Channel reads have no timeout of their own: closing the channel ends a read that waits too long.
+        // Started once the request is written, so a slow clip upload doesn't eat into the server's time.
+        val waitMs = relayWaitMs(req.path)
+        val timedOut = AtomicBoolean(false)
+        timer = watchdog.schedule({ timedOut.set(true); cc.close(channel) }, waitMs, TimeUnit.MILLISECONDS)
         val resp = try {
             readResponse(Tasks.await(cc.getInputStream(channel), 10, TimeUnit.SECONDS))
         } catch (e: Exception) {
@@ -128,7 +146,8 @@ private fun relay(context: Context, node: String, req: Request): Response {
         if (resp.code == UNREACHABLE) throw NotDelivered(IOException(String(resp.body)))
         return resp
     } finally {
-        timer.cancel(false)
+        timer?.cancel(false)
+        inFlight.compareAndSet(open, null) // same object: AtomicReference compares by identity
         cc.close(channel)
     }
 }

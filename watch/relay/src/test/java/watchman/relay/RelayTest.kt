@@ -96,4 +96,9 @@ class RelayTest {
         assertEquals(30_000, readTimeoutMs("/message/0123456789abcdef0123456789abcdef"))
         assertEquals(10_000, readTimeoutMs("/ping"))
     }
+
+    @Test fun watchWaitsLongerThanThePhoneCanTake() {
+        // Both base URLs failing to connect, then the server's full read timeout, plus slack for Bluetooth.
+        assertEquals(60_000 + 2 * CONNECT_TIMEOUT_MS + 15_000L, relayWaitMs("/talk"))
+    }
 }
