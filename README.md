@@ -289,6 +289,11 @@ APKs: `watch/phone/build/outputs/apk/debug/phone-debug.apk` and the watch's as b
 applicationId `watchman.ping` and must be signed with the same key (the same machine's debug key)
 or the Data Layer won't connect them; reinstall the watch app from this build too.
 
+**UI tests** (JVM, Robolectric + Compose ui-test, no device; a JDK `HttpServer` fakes the server):
+`cd watch && JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew :phone:testDebugUnitTest` (8 tests, ~27 s, most of it
+Robolectric's first start). Covers Save and test (ok, 401, bad URL, home fallback), Status, Settings (PUT body and
+bearer) and the Watch tab's URL check; not the Data Layer send.
+
 **Install on the phone:** Settings → About phone → Software information → tap *Build number* 7
 times; Settings → Developer options → *USB debugging* on. Plug in USB, accept the RSA prompt, then:
 ```sh
