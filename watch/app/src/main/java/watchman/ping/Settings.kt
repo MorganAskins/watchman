@@ -17,6 +17,13 @@ internal fun serverUrl(c: Context) = prefs(c).getString("server_url", null) ?: B
 internal fun homeUrl(c: Context) = prefs(c).getString("home_url", null) ?: BuildConfig.HOME_URL
 internal fun watchToken(c: Context) = prefs(c).getString("token", null).orEmpty()
 
+// True the first time only: the notification permission is asked once, after the first answer, never at launch.
+internal fun firstNotificationAsk(c: Context): Boolean {
+    if (prefs(c).getBoolean("asked_notifications", false)) return false
+    prefs(c).edit().putBoolean("asked_notifications", true).apply()
+    return true
+}
+
 // Fetches the phone's latest settings into prefs, then runs done (on the main thread), whether or not that worked.
 // shortcut: read when the app comes forward, not live; a WearableListenerService if changes must apply while open.
 internal fun syncSettings(c: Context, done: () -> Unit) {

@@ -200,6 +200,22 @@ internal fun errorStatus(e: Throwable) = when (e) {
     else -> e.javaClass.simpleName
 }
 
+// The failure in plain words with its remedy, for the talk screen; the raw detail goes to the Connection page.
+internal fun problemFor(e: Throwable, path: String): TalkUi.Problem = when {
+    e is SocketTimeoutException -> TalkUi.Problem("The server took too long", "Try again in a moment.")
+    e is HttpError && (e.code == 401 || e.code == 403) ->
+        TalkUi.Problem("The server turned the watch away", "Send the settings again from the phone app.")
+    e is HttpError && e.code == 404 && path.startsWith("/message/") ->
+        TalkUi.Problem("That message is gone", "The server keeps messages only until it restarts.", canRetry = false)
+    e is HttpError && e.code == 404 -> TalkUi.Problem("The server address looks wrong", "Check the addresses in the phone app.")
+    e is HttpError && e.code == 413 -> TalkUi.Problem("That was too long", "Keep it under 30 seconds.")
+    e is HttpError && e.code >= 500 -> TalkUi.Problem("The server had a problem", "Try again. If it keeps failing, check the server.")
+    e is HttpError -> TalkUi.Problem("Something went wrong", "Try again. Details are on the Connection page.")
+    e is NoBluetoothLink || e is TimeoutException || e is IOException ->
+        TalkUi.Problem("Can't reach the server", "Check the phone is nearby, or connect the watch to Wi-Fi.")
+    else -> TalkUi.Problem("Something went wrong", "Try again. Details are on the Connection page.")
+}
+
 internal fun errorDetail(where: String, e: Throwable) = "$where\n$e" + (e.cause?.let { "\ncause: $it" } ?: "")
 
 // ok, status, detail

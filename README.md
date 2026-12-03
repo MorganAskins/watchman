@@ -23,9 +23,10 @@ by voice.
 - **Watch app (Kotlin):** push-to-talk screen, mapped to a hardware button
   (double press of Home). Records a clip, uploads it, plays the reply. Gets
   pushes for incoming messages and lets me answer straight away. Colours come
-  only from a five-colour palette (`Palette` in `MainActivity.kt`, repeated in
-  the launcher icon XML): ink `#160B0C` background, orange `#C86236`, plum
-  `#864474`, yellow `#F7D543`, gold `#D2C16D`; every text pair meets WCAG AA.
+  only from a five-colour palette (`watch/relay/src/main/java/watchman/relay/Palette.kt`, shared by
+  both apps and repeated in the launcher icon XML): ink `#160B0C` background, orange `#C86236`, plum
+  `#864474`, yellow `#F7D543`, gold `#D2C16D`; every text pair meets WCAG AA
+  (asserted in `PaletteTest`).
 - **watchman server (Rust):** turns audio into text, gives it to the LLM with
   one tool per service, turns the answer back into audio. Keeps a short
   conversation so follow-ups work ("and the other one?").
@@ -252,22 +253,31 @@ A service sends text; the watch buzzes, and a tap plays it.
 
 ## Companion phone app (first slice)
 
-A phone app (`watch/phone`, Kotlin + Compose, same palette) configures the server and the watch.
-Four tabs:
+A phone app (`watch/phone`, Kotlin + Compose, same palette, edge to edge with no system action bar) configures
+the server and the watch. A bottom bar switches between **Home**, **Assistant** and **Connection**:
 
-- **Server:** tailnet URL, home-LAN URL and the admin token. The phone tries the tailnet URL
-  first (it runs Tailscale), then the home-LAN URL. *Save and test* calls `/status`.
-- **Status:** `/ping` (with the phone's round trip), server version, uptime and the stage times
-  of the last `/talk`.
-- **Settings:** edits `/config`: model (haiku, sonnet, opus), conversation memory (1–20 answers),
-  Piper voice (a file `$WATCHMAN_MODELS/<voice>.onnx` must exist) and Linear lookups on or off.
-  Changes apply from the next question; a new model or Linear setting replaces the Claude process
-  (and forgets the conversation).
-- **Watch:** the tailnet URL, home-LAN URL and token the watch uses, sent over the Wearable Data
-  Layer. The watch reads them each time Watchman comes forward (not while it is open) and keeps
-  them while the phone is away; blank or never sent → the build's defaults (`-PserverUrl`,
-  `-PhomeUrl`). The watch sends the token as a bearer; the server does not check it yet (step 5).
-  An http host must be one of those two.
+- **Setup** (first launch only; *Skip* on every step, then Home): 1. server address (Tailscale), home network address
+  and access token; 2. a live test with a clear pass or problem and its remedy (*Try again*); 3. *Send to watch*.
+  An install that already has a saved token skips it.
+- **Home:** three health rows, each icon + words + colour: *Server* (version, uptime, round trip and whether it
+  went via Tailscale or the home network), *Watch* (connected or not, when settings were last sent) and *Relay*
+  (the last request the watch sent through this phone, and how long ago). Under them, the last talk's stage times as
+  a proportional bar with a legend (Convert audio, Speech to text, Claude, Voice). Refreshes every 15 s while on
+  screen, and on pull. A server problem (unreachable, wrong token) offers *Fix connection*.
+- **Assistant:** edits `/config`: model (Haiku, Sonnet, Opus), memory (1–20 answers), voice (a file
+  `$WATCHMAN_MODELS/<voice>.onnx` must exist) and Linear lookups on or off. *Save* confirms in a snackbar. Changes
+  apply from the next question; a new model or Linear setting replaces the Claude process (and forgets the
+  conversation). If the server can't be reached or refuses the token, it says so and offers *Go to Connection*.
+- **Connection:** *This phone*: the two server addresses (Tailscale first, then the home network) and the access
+  token (the server's admin token), checked as you type (must start with `http://` or `https://`); *Save and test*
+  calls `/status`. *Watch*: the addresses the watch uses when the phone isn't nearby (*Same addresses as this phone*
+  by default) and an optional watch token, sent over the Wearable Data Layer with *Send to watch*. The admin token is
+  never sent to the watch. The watch reads them each time Watchman comes forward (not while it is open) and keeps
+  them while the phone is away; blank or never sent → the build's defaults (`-PserverUrl`, `-PhomeUrl`). The watch
+  sends its token as a bearer; the server does not check it yet (step 5). An http host must be one of those two.
+  Both token fields have show/hide.
+
+Every problem is written out in words (starting "Problem:") with what to do about it, as well as in orange.
 
 **Server:** set `WATCHMAN_ADMIN_TOKEN` (unset → `/config` and `/status` answer 401). The config is
 saved owner-only as `$WATCHMAN_DATA/config.json`; a missing or broken file means the defaults
@@ -290,9 +300,11 @@ applicationId `watchman.ping` and must be signed with the same key (the same mac
 or the Data Layer won't connect them; reinstall the watch app from this build too.
 
 **UI tests** (JVM, Robolectric + Compose ui-test, no device; a JDK `HttpServer` fakes the server):
-`cd watch && JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew :phone:testDebugUnitTest` (8 tests, ~27 s, most of it
-Robolectric's first start). Covers Save and test (ok, 401, bad URL, home fallback), Status, Settings (PUT body and
-bearer) and the Watch tab's URL check; not the Data Layer send.
+`cd watch && JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew :phone:testDebugUnitTest`. `PhoneUiTest` (13 tests) covers
+Save and test (ok, 401, bad URL refused before any request, home fallback), Home (health, stage times, *Fix
+connection* on a wrong token), Assistant (PUT body and bearer, wrong token → *Go to Connection*), the watch URL check,
+token show/hide and first-run setup (skip, pass, wrong token); not the Data Layer send. Golden screenshots: see
+*Emulators and visual tests*.
 
 **Install on the phone:** Settings → About phone → Software information → tap *Build number* 7
 times; Settings → Developer options → *USB debugging* on. Plug in USB, accept the RSA prompt, then:
@@ -316,9 +328,9 @@ the Wearable Data Layer; the phone forwards them to the server and sends the rep
   (`wifi`, else `bluetooth`), and Ping's detail says why the phone was skipped. A talk that already reached the
   phone is not sent again (it may have been answered); ping, device and message fetches are.
 - **Phone:** `RelayService` (a `WearableListenerService`, started by Play Services, so the app need not be open)
-  forwards to the Server tab's tailnet URL, then the home-LAN URL if that one can't connect. Only the watch's own
+  forwards to the Connection screen's Tailscale address, then the home-LAN URL if that one can't connect. Only the watch's own
   requests are relayed (`GET /ping`, `POST /talk`, `POST /device`, `GET /message/{id}`); the watch's token passes
-  through, the phone's admin token is never sent. The Status tab shows the last relayed request.
+  through, the phone's admin token is never sent. Home's *Relay* row shows the last relayed request.
 - **Bandwidth:** relayed talks and messages ask for Ogg Opus (`Accept: audio/ogg`): ~3 kB per second of speech
   instead of ~44 kB for Piper's WAV (measured on a 5 s test tone with this machine's ffmpeg: 221 kB → 21 kB).
   Android's `MediaPlayer` plays Ogg Opus (Android 5+); the direct routes still get WAV.
@@ -342,8 +354,70 @@ JAVA_HOME=/usr/lib/jvm/java-27-openjdk ./gradlew assembleDebug   # both APKs, sa
 adb -s <phone-serial> install -r phone/build/outputs/apk/debug/phone-debug.apk
 adb -s <watch-ip>:<port> install -r app/build/outputs/apk/debug/app-debug.apk
 ```
-Then on the phone: Tailscale connected; open Watchman once; *Server* tab → tailnet URL, home-LAN URL, admin
-token → *Save and test* (`saved · connected … · tailnet`). On the watch: open Watchman, tap *Ping* →
-`200 pong · phone`. The phone's *Status* tab then shows `GET /ping · 200 · … ms · tailnet`.
+Then on the phone: Tailscale connected; open Watchman once; setup (or *Connection*) → server address, home network
+address, access token → *Save and test* (`Saved. Connected to … via Tailscale.`). On the watch: open Watchman, tap
+*Connection* at the end of the list, then *Ping* → `200 pong · phone`. The phone's Home then shows *Relay*: `Last
+request from the watch: GET /ping · 200 · … ms via Tailscale`.
 Rollback: `git revert` the relay commits and reinstall both APKs; the server change is backwards compatible
 (clients that don't send `Accept: audio/ogg` get WAV as before).
+
+## Watch app flow (UX stage 2)
+
+The first screen is only the talk disc; developer details live on a *Connection* page reached from the chip at the end
+of the list (Ping, the two URLs, the last problem's raw detail; *Back* or the back gesture returns).
+
+- **Six states**, each with its own shape or icon, word and colour (never colour alone): *Ready* (orange disc, mic,
+  "Talk"), *Listening* (yellow disc, seconds, a ring that fills to the 30 s limit), *Thinking* (spinner), *Speaking*
+  (plum disc, "Stop", pulsing ring), *Answer* (the answer as the main scrollable text, rotary too; "You said …" under
+  it, a *via phone / Wi-Fi / Bluetooth* pill and *Replay*) and *Problem* (warning, plain words, the remedy and *Try
+  again*: "Can't reach the server — check the phone is nearby", "Didn't hear anything", …).
+- **Talking:** hold the disc and release to send, or tap once to start and tap again to send (a press shorter than
+  400 ms is a tap). Tapping while it speaks stops playback. Haptics differ for start, stop, answer and problem;
+  TalkBack reads the disc's state ("Listening, 12 of 30 seconds") and action.
+- **Permissions in context:** the first talk explains the microphone, then asks (*Allow* / *Not now*); notifications
+  are asked once, after the first answer. Nothing is asked at launch.
+- **Pushed messages** show as *New message* with the text, *Replay* and "Tap or hold to answer".
+- Debug builds keep the canned-state hook for screenshots: `adb shell am start -n watchman.ping/.MainActivity --es
+  state <name>` with `ready askmic listening thinking fetching speaking answer message problem silence micdenied
+  connection` (the old `idle recording sending playing error ping` still work). The phone has `--es screen
+  setup|home|assistant|connection` on `watchman.ping/watchman.phone.MainActivity`.
+
+## Emulators and visual tests
+
+**Gate** (run before every commit; no device needed):
+```sh
+cd watch
+ANDROID_HOME=$HOME/Android/Sdk JAVA_HOME=/usr/lib/jvm/java-27-openjdk \
+  ./gradlew assembleDebug testDebugUnitTest :app:verifyRoborazziDebug :phone:verifyRoborazziDebug
+cd .. && cargo test
+```
+That builds both apps, runs every unit and Robolectric test (`PaletteTest` for WCAG contrast, `WatchUiTest`,
+`PhoneUiTest`, relay) and compares the golden screenshots.
+
+**Golden screenshots** ([Roborazzi](https://github.com/takahirom/roborazzi) 1.81.0 on Robolectric, JVM only):
+`WatchScreenshotTest` renders every watch state on a 454 px round watch (clipped to the circle, time fixed at 10:10)
+and `PhoneScreenshotTest` every phone screen (setup steps, Home, Assistant, Connection; loaded, loading and problem)
+on a Pixel 9, all from fixed placeholder data. Goldens live in `watch/app/src/test/screenshots/` and
+`watch/phone/src/test/screenshots/`. After a deliberate UI change, re-record and look at every changed PNG:
+```sh
+./gradlew :app:recordRoborazziDebug :phone:recordRoborazziDebug -PserverUrl=http://10.0.2.2:8080 -PhomeUrl=http://10.0.2.2:8080
+```
+Always pass the placeholder URLs when recording: your `~/.gradle/gradle.properties` holds real addresses, and nothing
+real may land in a committed image. (The tests never read `BuildConfig`, so the gate passes without the flags.)
+
+**Emulators** (real rendering, the round bezel, the system theme): `scripts/emulators.sh`, run outside any sandbox
+(it needs `/dev/kvm` and writes under `~/.android`):
+```sh
+scripts/emulators.sh up       # create AVDs watchman_phone (Pixel 9) and watchman_watch (Wear OS large round) if missing,
+                              # build debug APKs with the 10.0.2.2 placeholder URLs, boot both headless
+scripts/emulators.sh shots    # install, grant mic/notifications, one PNG per watch state and phone screen,
+                              # contact sheets watch/build/shots/watch-sheet.png and phone-sheet.png
+scripts/emulators.sh down     # stop both
+```
+`install` alone reinstalls without building. Memory: the two emulators leave ~3 GB free on a 15 GB host, so the script
+never runs Gradle while one is up (`down` first) and stops the Gradle daemon before booting. Its APKs point at
+`10.0.2.2` (the host as seen from an emulator): rebuild before installing on real devices. Missing `/dev/kvm` or system
+images fail with the command that fixes them.
+
+**What emulators cannot cover** (the two are not paired): the phone relay and *Send to watch* (Wearable Data Layer),
+the real microphone and speaker, haptics, the rotary bezel, and Doze. Those are on-device checks in TODO.md.

@@ -1,0 +1,193 @@
+package watchman.ping
+
+import android.Manifest
+import android.app.Application
+import android.content.Context
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import com.github.takahirom.roborazzi.RobolectricDeviceQualifiers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import watchman.relay.Request
+import watchman.relay.Response
+import java.io.File
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+
+// The watch's talk flow on the JVM under Robolectric: the real ViewModel and screens, with the network, the player
+// and the ping faked. Each send waits until the test answers it.
+@RunWith(RobolectricTestRunner::class)
+@Config(qualifiers = RobolectricDeviceQualifiers.WearOSLargeRound)
+class WatchUiTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    private val ctx = ApplicationProvider.getApplicationContext<Application>()
+    private val sends = mutableListOf<Pair<Request, CompletableDeferred<Outcome>>>()
+    private var plays = 0
+    private var playUntilStopped = false
+    private var playCancelled = false
+    private lateinit var vm: TalkViewModel
+    private var scenario: ActivityScenario<ComponentActivity>? = null
+
+    @Before fun setUp() {
+        File(ctx.cacheDir, "clip.m4a").writeBytes(byteArrayOf(1, 2, 3)) // the shadow recorder writes no file
+        ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+            .putString("server_url", PH).putString("home_url", PH).commit()
+    }
+
+    @After fun tearDown() { scenario?.close() }
+
+    private fun open(mic: Boolean = true) {
+        if (mic) shadowOf(ctx).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        vm = TalkViewModel(
+            send = { _, req -> CompletableDeferred<Outcome>().also { sends += req to it }.await() },
+            player = {
+                plays++
+                if (playUntilStopped) try { awaitCancellation() } finally { playCancelled = true }
+            },
+            pinger = { Triple(true, "200 pong · phone", "via phone Pixel 9/ping") },
+        )
+        scenario = host { WatchTheme { WatchApp(vm) } }
+    }
+
+    private fun answer(result: Result<Response>) {
+        compose.waitUntil(5_000) { sends.any { !it.second.isCompleted } }
+        sends.last { !it.second.isCompleted }.second.complete(Outcome("phone", "via phone Pixel 9/talk", result))
+    }
+
+    private fun spoken(vararg headers: Pair<String, String>) =
+        Result.success(Response(200, mapOf("Content-Type" to "audio/ogg") + headers, ByteArray(4)))
+
+    private val talkReply = spoken("X-Transcript" to "what%27s%20the%20weather", "X-Answer" to "Mild%20and%20dry")
+
+    private fun disc() = compose.onNodeWithContentDescription("Talk")
+
+    // Waits for a line containing text, scrolling the lazy list to it if it is composed off screen.
+    private fun shows(text: String): SemanticsNodeInteraction {
+        val m = hasText(text, substring = true)
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(m).fetchSemanticsNodes().isNotEmpty() ||
+                runCatching { compose.onNode(hasScrollToIndexAction()).performScrollToNode(m) }.isSuccess
+        }
+        return compose.onNode(m)
+    }
+
+    // The list is lazy: scroll the item into view first.
+    private fun click(text: String) {
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(text))
+        compose.onNodeWithText(text).performClick()
+    }
+
+    private fun talk() {
+        disc().performClick()
+        shows("Listening")
+        disc().performClick()
+        shows("Thinking…")
+    }
+
+    @Test fun tapStartsListeningAndSecondTapSends() {
+        open()
+        disc().performClick()
+        shows("Listening")
+        disc().performClick()
+        shows("Thinking…")
+        answer(talkReply)
+        shows("Mild and dry")
+        shows("You said “what's the weather”")
+        assertEquals("/talk", sends.single().first.path)
+    }
+
+    @Test fun holdRecordsAndReleaseSends() {
+        open()
+        disc().performTouchInput { down(center) }
+        shows("Listening")
+        disc().performTouchInput { advanceEventTime(600); up() }
+        shows("Thinking…")
+    }
+
+    @Test fun problemShownInPlainWordsWithRetry() {
+        open()
+        talk()
+        answer(Result.failure(ConnectException("failed to connect to /10.0.2.2 (port 8080)")))
+        shows("Can't reach the server")
+        shows("Check the phone is nearby")
+        compose.onAllNodes(hasText("java.", substring = true)).assertCountEquals(0)
+        click("Try again")
+        compose.waitUntil(5_000) { sends.size == 2 }
+        assertEquals("/talk", sends[1].first.path)
+    }
+
+    @Test fun tapWhileSpeakingStopsPlayback() {
+        playUntilStopped = true
+        open()
+        talk()
+        answer(talkReply)
+        shows("Speaking · tap to stop")
+        disc().performClick()
+        shows("Answer")
+        compose.waitUntil(5_000) { playCancelled }
+    }
+
+    @Test fun replayFollowsAnAnswer() {
+        open()
+        talk()
+        answer(talkReply)
+        shows("Mild and dry")
+        click("Replay")
+        compose.waitUntil(5_000) { plays == 2 }
+    }
+
+    @Test fun diagnosticsReachableFromTheChip() {
+        open()
+        talk()
+        answer(Result.failure(SocketTimeoutException("timeout")))
+        shows("The server took too long")
+        compose.onAllNodes(hasText("SocketTimeoutException", substring = true)).assertCountEquals(0)
+        click("Connection")
+        shows(PH)
+        shows("SocketTimeoutException") // the raw detail lives here only
+        click("Ping")
+        shows("200 pong · phone")
+        click("Back")
+        shows("The server took too long")
+    }
+
+    @Test fun firstTalkAsksForTheMic() {
+        open(mic = false)
+        disc().performClick()
+        shows("Allow")
+        shows("It only listens while you talk.")
+        assertEquals(0, sends.size)
+    }
+
+    @Test fun pushedMessageShowsAsAMessage() {
+        open()
+        compose.runOnIdle { vm.message(ctx, "0".repeat(32)) }
+        shows("Getting your message…")
+        answer(spoken("X-Text" to "Build%20finished"))
+        shows("New message")
+        shows("Build finished")
+        shows("Tap or hold to answer")
+        assertEquals("/message/" + "0".repeat(32), sends.single().first.path)
+    }
+}

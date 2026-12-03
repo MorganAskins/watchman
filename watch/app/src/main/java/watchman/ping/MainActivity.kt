@@ -11,69 +11,26 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
-import androidx.wear.compose.foundation.lazy.TransformingLazyColumnItemScope
-import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
 import androidx.wear.compose.material3.AppScaffold
-import androidx.wear.compose.material3.ButtonDefaults
-import androidx.wear.compose.material3.CircularProgressIndicator
-import androidx.wear.compose.material3.ColorScheme
-import androidx.wear.compose.material3.CompactButton
-import androidx.wear.compose.material3.MaterialTheme
-import androidx.wear.compose.material3.ProgressIndicatorDefaults
-import androidx.wear.compose.material3.ScreenScaffold
-import androidx.wear.compose.material3.SurfaceTransformation
-import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.lazy.TransformationSpec
-import androidx.wear.compose.material3.lazy.rememberTransformationSpec
-import androidx.wear.compose.material3.lazy.transformedHeight
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -91,54 +48,6 @@ private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30
 // The activity is exported (launcher), so an id extra from another app is untrusted.
 internal val MESSAGE_ID = Regex("[0-9a-f]{32}")
 
-// The owner's palette: the only colours in the app, aside from blends of them. The launcher icon XML repeats them.
-private object Palette {
-    val Ink = Color(0xFF160B0C)
-    val Orange = Color(0xFFC86236)
-    val Plum = Color(0xFF864474)
-    val Yellow = Color(0xFFF7D543)
-    val Gold = Color(0xFFD2C16D)
-}
-
-private fun plumOnInk(alpha: Float) = Palette.Plum.copy(alpha = alpha).compositeOver(Palette.Ink)
-
-// Plain plum is 2.84:1 on ink; lifted with gold to 4:1 so the sending ring and border clear 3:1.
-private val PlumLight = Palette.Gold.copy(alpha = 0.25f).compositeOver(Palette.Plum)
-
-// Ink background. Yellow records and labels, orange is the idle button and errors, plum is sending and playing,
-// gold is secondary text. Every rendered pair passes WCAG AA.
-private val WatchmanColors = ColorScheme(
-    primary = Palette.Yellow,
-    primaryDim = Palette.Gold,
-    primaryContainer = Palette.Plum,
-    onPrimary = Palette.Ink,
-    onPrimaryContainer = Palette.Yellow,
-    secondary = Palette.Orange,
-    secondaryDim = Palette.Orange,
-    secondaryContainer = Palette.Plum,
-    onSecondary = Palette.Ink,
-    onSecondaryContainer = Palette.Yellow,
-    tertiary = PlumLight,
-    tertiaryDim = PlumLight,
-    tertiaryContainer = Palette.Plum,
-    onTertiary = Palette.Ink,
-    onTertiaryContainer = Palette.Yellow,
-    surfaceContainerLow = plumOnInk(0.15f),
-    surfaceContainer = plumOnInk(0.25f),
-    surfaceContainerHigh = plumOnInk(0.35f),
-    onSurface = Palette.Yellow,
-    onSurfaceVariant = Palette.Gold,
-    outline = Palette.Gold,
-    outlineVariant = PlumLight,
-    background = Palette.Ink,
-    onBackground = Palette.Yellow,
-    error = Palette.Orange,
-    errorDim = Palette.Orange,
-    errorContainer = plumOnInk(0.35f),
-    onError = Palette.Ink,
-    onErrorContainer = Palette.Yellow,
-)
-
 class MainActivity : ComponentActivity() {
     private val vm: TalkViewModel by viewModels()
 
@@ -149,10 +58,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) openMessage(intent) // not again from Recents
         }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
-        setContent { MaterialTheme(colorScheme = WatchmanColors) { TalkScreen(vm) } }
+        setContent { WatchTheme { WatchApp(vm) } }
     }
 
     // Every time the app comes forward, not only on a fresh onCreate: reopening a live activity skips onCreate.
@@ -176,52 +82,61 @@ class MainActivity : ComponentActivity() {
         intent.getStringExtra("id")?.takeIf { it.matches(MESSAGE_ID) }?.let { vm.message(applicationContext, it) }
 }
 
-sealed interface Phase {
-    data object Idle : Phase
-    data class Recording(val since: Long) : Phase // SystemClock.elapsedRealtime() at start
-    data object Sending : Phase
-    data object Playing : Phase
-    data object Done : Phase
-    data object Error : Phase
-}
-
 // Outlives activity recreation (rotation etc.), so an in-flight talk or ping is neither lost nor re-sent.
-class TalkViewModel : ViewModel() {
-    var phase by mutableStateOf<Phase>(Phase.Idle)
+// The network, the player and the ping come in as parameters so tests can pass fakes; the defaults are the real ones.
+internal class TalkViewModel(
+    private val send: suspend (Context, Request) -> Outcome = { c, r -> withContext(Dispatchers.IO) { exchange(c, r) } },
+    private val player: suspend (File) -> Unit = ::play,
+    private val pinger: suspend (Context) -> Triple<Boolean, String, String> = { withContext(Dispatchers.IO) { pingServer(it) } },
+) : ViewModel() {
+    var ui by mutableStateOf<TalkUi>(TalkUi.Ready)
         private set
-    var result by mutableStateOf("" to "") // status to detail
-        private set
-    var transcript by mutableStateOf("")
+    var showConnection by mutableStateOf(false) // the diagnostics page
+    var lastProblem by mutableStateOf("") // raw detail of the last failure, for the Connection page only
         private set
     var pingResult by mutableStateOf<Triple<Boolean, String, String>?>(null) // ok, status, detail
         private set
-    private var job: Job? = null
+    private var job: Job? = null // the talk, message, replay or ping in flight
+    private var playJob: Job? = null
+    private var tick: Job? = null
     private var recorder: MediaRecorder? = null
     private var limit: Job? = null
     private var waiting: String? = null // a message tapped mid-recording; fetched after that talk
+    private var lastReply: Reply? = null
+    private var lastFile: File? = null
+    private var lastRequest: Request? = null // for Try again; null when the problem was the mic
 
-    private fun show(phase: Phase, status: String, detail: String = "") {
-        this.phase = phase
-        result = status to detail
-        if (status.isNotEmpty()) Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
+    private val busy get() = job?.isActive == true || recorder != null
+
+    private fun problem(p: TalkUi.Problem, raw: String) {
+        ui = p
+        lastProblem = raw
+        Log.i(TAG, "${p.title}: $raw")
     }
 
     fun ping(context: Context) {
-        if (job?.isActive == true || recorder != null) return
+        if (busy) return
         pingResult = Triple(true, "…", "")
         job = viewModelScope.launch {
-            val r = withContext(Dispatchers.IO) { pingServer(context) }
+            val r = pinger(context)
             pingResult = r
             val (_, status, detail) = r
             Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
         }.apply { invokeOnCompletion { if (it is CancellationException) pingResult = null } } // cut short by a message tap
     }
 
-    fun micDenied() = show(Phase.Error, "no mic permission")
+    fun askMic() { ui = TalkUi.AskMic }
+    fun ready() { ui = TalkUi.Ready }
+    fun micDenied() {
+        lastRequest = null
+        problem(TalkUi.Problem("Watchman can't use the microphone", "Allow it in Settings › Apps › Watchman › Permissions."),
+            "no mic permission")
+    }
 
     // True only if the mic is now recording.
-    fun startRecording(context: Context): Boolean {
-        if (job?.isActive == true || recorder != null) return false
+    fun start(context: Context): Boolean {
+        if (busy) return false
+        lastRequest = null
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
             else @Suppress("DEPRECATION") MediaRecorder()
         try {
@@ -236,24 +151,36 @@ class TalkViewModel : ViewModel() {
             r.start()
         } catch (e: Exception) {
             r.release()
-            show(Phase.Error, "mic error", e.toString())
+            problem(TalkUi.Problem("The microphone isn't working", "Close other apps using it, then try again."), "mic error\n$e")
             return false
         }
         recorder = r
-        transcript = ""
-        show(Phase.Recording(SystemClock.elapsedRealtime()), "recording")
-        limit = viewModelScope.launch { delay(MAX_RECORDING_MS); stopAndSend(context) }
+        val since = SystemClock.elapsedRealtime()
+        ui = TalkUi.Listening(0)
+        tick = viewModelScope.launch {
+            while (true) {
+                delay(1000)
+                ui = TalkUi.Listening(((SystemClock.elapsedRealtime() - since) / 1000).toInt().coerceAtMost(30))
+            }
+        }
+        limit = viewModelScope.launch { delay(MAX_RECORDING_MS); stop(context) }
         return true
     }
 
-    fun stopAndSend(context: Context) {
+    fun stop(context: Context) {
         val r = recorder ?: return
         recorder = null
         limit?.cancel()
+        tick?.cancel()
         val ok = try { r.stop(); true } catch (e: RuntimeException) { false } // throws if nothing was recorded
         r.release()
-        if (!ok) { show(Phase.Error, "too short"); fetchWaiting(context); return }
-        show(Phase.Sending, "sending")
+        if (!ok) {
+            problem(TalkUi.Problem("Didn't hear anything", "Hold while you speak, or tap once to start and again to stop."),
+                "too short: nothing was recorded")
+            fetchWaiting(context)
+            return
+        }
+        ui = TalkUi.Thinking()
         job = viewModelScope.launch {
             val clip = withContext(Dispatchers.IO) { clipFile(context).readBytes() }
             reply(context, Request("POST", "/talk", mapOf("Content-Type" to CLIP_TYPE), clip))
@@ -267,18 +194,34 @@ class TalkViewModel : ViewModel() {
         if (recorder != null) { waiting = id; return }
         job?.cancel()
         closeRelay() // the cancelled request's blocking read ends now, not at its timeout
-        transcript = ""
-        show(Phase.Sending, "fetching")
+        ui = TalkUi.Thinking(fetching = true)
         job = viewModelScope.launch { reply(context, Request("GET", "/message/$id", emptyMap(), ByteArray(0))) }
     }
 
     private fun fetchWaiting(context: Context) = waiting?.let { waiting = null; message(context, it) }
 
+    fun stopPlayback() { playJob?.cancel() } // play() releases the player on cancel
+
+    fun replay() {
+        val (r, f) = (lastReply ?: return) to (lastFile ?: return)
+        if (busy) return
+        job = viewModelScope.launch { speak(f, r) }
+    }
+
+    // Sends the last request again; false if there is none (the problem was the mic), and the caller starts a talk.
+    fun retry(context: Context): Boolean {
+        val req = lastRequest ?: return false
+        if (busy) return true
+        ui = TalkUi.Thinking(fetching = req.path.startsWith("/message/"))
+        job = viewModelScope.launch { reply(context, req) }
+        return true
+    }
+
     // Sends req over the first route that works (see exchange), then plays the reply with its text on screen.
     // A talk reply carries X-Transcript and X-Answer, a pushed message X-Text.
     private suspend fun reply(context: Context, req: Request) {
-        val out = withContext(Dispatchers.IO) { exchange(context, req) }
-        val (route, url) = out.route to out.where
+        lastRequest = req
+        val out = send(context, req)
         try {
             val resp = out.result.getOrThrow().orThrow()
             val heard = resp.text("X-Transcript")
@@ -286,32 +229,60 @@ class TalkViewModel : ViewModel() {
             // Ogg Opus from the phone relay, WAV on the direct routes; MediaPlayer plays either.
             val file = File(context.cacheDir, if (resp.header("Content-Type").orEmpty().startsWith("audio/ogg")) "reply.ogg" else "reply.wav")
             withContext(Dispatchers.IO) { file.writeBytes(resp.body) }
-            transcript = if (heard.isBlank()) "" else "“$heard”"
-            show(Phase.Playing, "playing", answer)
-            play(file)
-            show(Phase.Done, "done · $route", answer)
+            val r = Reply(answer, heard.trim(), out.route, message = req.path.startsWith("/message/"))
+            lastReply = r
+            lastFile = file
+            Log.i(TAG, "reply · ${out.route}")
+            speak(file, r)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             val text = (e as? HttpError)?.text.orEmpty()
             // A message whose speech failed: show its text as the answer.
-            if (text.isNotEmpty()) show(Phase.Done, "${errorStatus(e)} no audio · $route", text)
-            else show(Phase.Error, "${errorStatus(e)} · $route", errorDetail(url, e))
+            if (text.isNotEmpty()) {
+                lastProblem = "${errorStatus(e)} no audio · ${out.route}"
+                ui = TalkUi.Answer(Reply(text, "", out.route, message = true))
+            } else problem(problemFor(e, req.path), "${errorStatus(e)} · ${out.route}\n${errorDetail(out.where, e)}")
         }
     }
 
-    // Debug-only canned states, so every screen can be screenshotted without a server or a voice.
+    // Plays the reply while showing it, then shows it as the answer, also when stopped or when the player fails.
+    private suspend fun speak(file: File, r: Reply) = coroutineScope {
+        val speaking = TalkUi.Speaking(r)
+        ui = speaking
+        playJob = launch {
+            try {
+                player(file)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                lastProblem = "player error\n$e"
+            }
+        }
+        playJob?.join()
+        if (ui === speaking) ui = TalkUi.Answer(r) // not over a newer state (a message tap already showed Thinking)
+    }
+
+    // Debug-only canned states, so every screen can be screenshotted without a server or a voice. Placeholder data
+    // only, never BuildConfig, so no real address reaches a screenshot.
     fun forceState(state: String) {
-        val heard = "“what's the weather tomorrow?”"
-        val answer = "Mild and dry, around 14 degrees, with rain arriving after dark."
+        val trouble = TalkUi.Problem("Can't reach the server", "Check the phone is nearby, or connect the watch to Wi-Fi.")
         when (state) {
-            "idle" -> show(Phase.Idle, "")
-            "recording" -> show(Phase.Recording(SystemClock.elapsedRealtime()), "recording")
-            "sending" -> show(Phase.Sending, "sending")
-            "playing" -> { transcript = heard; show(Phase.Playing, "playing", answer) }
-            "answer" -> { transcript = heard; show(Phase.Done, "done · phone", answer) }
-            "error" -> show(Phase.Error, "timeout · bluetooth",
-                "${BuildConfig.SERVER_URL}/talk\njava.net.SocketTimeoutException: timeout")
-            "ping" -> pingResult = Triple(true, "200 pong · phone", "via phone Pixel/ping")
+            "idle", "ready" -> ui = TalkUi.Ready
+            "askmic" -> ui = TalkUi.AskMic
+            "recording", "listening" -> ui = TalkUi.Listening(12)
+            "sending", "thinking" -> ui = TalkUi.Thinking()
+            "fetching" -> ui = TalkUi.Thinking(fetching = true)
+            "playing", "speaking" -> ui = TalkUi.Speaking(CANNED_REPLY)
+            "answer" -> ui = TalkUi.Answer(CANNED_REPLY)
+            "message" -> ui = TalkUi.Answer(CANNED_MESSAGE)
+            "error", "problem" -> problem(trouble,
+                "timeout · bluetooth\nhttp://10.0.2.2:8080/talk\njava.net.SocketTimeoutException: timeout")
+            "silence" -> problem(TalkUi.Problem("Didn't hear anything",
+                "Hold while you speak, or tap once to start and again to stop."), "too short: nothing was recorded")
+            "micdenied" -> micDenied()
+            "ping", "connection" -> {
+                showConnection = true
+                pingResult = Triple(true, "200 pong · phone", "via phone Pixel 9/ping")
+            }
         }
     }
 
@@ -319,6 +290,11 @@ class TalkViewModel : ViewModel() {
         recorder?.release()
     }
 }
+
+// Long on purpose, so the canned answer exercises scrolling.
+internal val CANNED_REPLY = Reply("Mild and dry, around 14 degrees, with rain arriving after dark. Take a light jacket if " +
+    "you're out late; the wind picks up from the west around nine.", "what's the weather tomorrow?", "phone", false)
+internal val CANNED_MESSAGE = Reply("Build finished: all 42 tests passed on main.", "", "phone", true)
 
 private fun clipFile(context: Context) = File(context.cacheDir, "clip.m4a")
 
@@ -341,152 +317,36 @@ private suspend fun play(file: File) = suspendCancellableCoroutine { cont ->
 }
 
 
+// The talk screen or the Connection page, with the permissions asked in context: the microphone on the first talk
+// (after an explainer), notifications once after the first answer. Never at launch.
 @Composable
-fun TalkScreen(vm: TalkViewModel) {
-    val context = LocalContext.current.applicationContext
-    val haptic = LocalHapticFeedback.current
-    val colors = MaterialTheme.colorScheme
-    val type = MaterialTheme.typography
-    val phase = vm.phase
-    val (status, detail) = vm.result
-    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (!granted) vm.micDenied()
+internal fun WatchApp(vm: TalkViewModel) {
+    val ctx = LocalContext.current.applicationContext
+    // After a grant, back to Ready: recording never starts without a fresh tap.
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) vm.ready() else vm.micDenied() }
+    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun granted(p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
+    fun start() { if (granted(Manifest.permission.RECORD_AUDIO)) vm.start(ctx) else vm.askMic() }
+    val answered = vm.ui is TalkUi.Answer
+    LaunchedEffect(answered) {
+        if (answered && Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS) && firstNotificationAsk(ctx))
+            askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
-    val listState = rememberTransformingLazyColumnState()
-    val spec = rememberTransformationSpec()
+    BackHandler(vm.showConnection) { vm.showConnection = false }
     AppScaffold {
-        ScreenScaffold(scrollState = listState) { contentPadding ->
-            TransformingLazyColumn(state = listState, contentPadding = contentPadding) {
-                item {
-                    // Hold to record, release to send. A Box, since Button's click handling swallows press/release.
-                    TalkButton(phase, Modifier, Modifier.pointerInput(Unit) {
-                        awaitEachGesture {
-                            awaitFirstDown()
-                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-                                != PackageManager.PERMISSION_GRANTED
-                            ) {
-                                askMic.launch(Manifest.permission.RECORD_AUDIO)
-                                return@awaitEachGesture
-                            }
-                            val started = vm.startRecording(context)
-                            if (started) haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
-                            try {
-                                // Consume moves so the scrolling list can't take over the hold.
-                                do {
-                                    val event = awaitPointerEvent()
-                                    event.changes.forEach { it.consume() }
-                                } while (event.changes.any { it.pressed })
-                            } finally {
-                                vm.stopAndSend(context) // also on cancel (e.g. recreation), so the mic is freed
-                                if (started) haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                            }
-                        }
-                    })
-                }
-                if (phase == Phase.Error && status.isNotEmpty()) {
-                    item { Text("error · $status", edgeText(spec), colors.error, textAlign = TextAlign.Center, style = type.titleMedium) }
-                    if (detail.isNotEmpty()) item {
-                        Text(detail, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
-                            style = type.bodySmall)
-                    }
-                }
-                if ((phase == Phase.Playing || phase == Phase.Done) && vm.transcript.isNotEmpty()) item {
-                    Text(vm.transcript, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
-                        style = type.bodyMedium)
-                }
-                if ((phase == Phase.Playing || phase == Phase.Done) && detail.isNotEmpty()) item {
-                    Text(detail, edgeText(spec), colors.onSurface, textAlign = TextAlign.Center, style = type.bodyLarge)
-                }
-                if (phase == Phase.Done) item {
-                    Text(status, edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center,
-                        style = type.labelSmall)
-                }
-                item {
-                    CompactButton(
-                        onClick = { vm.ping(context) },
-                        modifier = Modifier.transformedHeight(this, spec),
-                        colors = ButtonDefaults.filledTonalButtonColors(),
-                        transformation = SurfaceTransformation(spec),
-                    ) { Text("Ping") }
-                }
-                val ping = vm.pingResult
-                if (ping != null && ping.second.isNotBlank()) item {
-                    Text(ping.second, edgeText(spec), if (ping.first) colors.onSurface else colors.error,
-                        textAlign = TextAlign.Center, style = type.labelMedium)
-                }
-                item {
-                    Text(ping?.third?.takeIf { it.isNotEmpty() } ?: "${serverUrl(context)}\n${homeUrl(context)}",
-                        edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center, style = type.bodyExtraSmall)
-                }
+        if (vm.showConnection) ConnectionScreen(Diag(serverUrl(ctx), homeUrl(ctx), vm.pingResult, vm.lastProblem),
+            onPing = { vm.ping(ctx) }, onBack = { vm.showConnection = false })
+        else TalkScreen(vm.ui) { e ->
+            when (e) {
+                TalkEvent.Start -> start()
+                TalkEvent.Stop -> vm.stop(ctx)
+                TalkEvent.StopPlayback -> vm.stopPlayback()
+                TalkEvent.Replay -> vm.replay()
+                TalkEvent.Retry -> if (!vm.retry(ctx)) start()
+                TalkEvent.AllowMic -> askMic.launch(Manifest.permission.RECORD_AUDIO)
+                TalkEvent.NotNow -> vm.ready()
+                TalkEvent.OpenConnection -> vm.showConnection = true
             }
         }
-    }
-}
-
-// Text that shrinks and fades at the round screen's top and bottom edges like the list's other items.
-private fun TransformingLazyColumnItemScope.edgeText(spec: TransformationSpec) =
-    Modifier.transformedHeight(this, spec)
-        .graphicsLayer { with(spec) { applyContainerTransformation(scrollProgress) } }
-        .fillMaxWidth().padding(horizontal = 8.dp)
-
-@Composable
-private fun TalkButton(phase: Phase, modifier: Modifier, touch: Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val type = MaterialTheme.typography
-    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(132.dp), contentAlignment = Alignment.Center) {
-            when (phase) {
-                is Phase.Recording -> PulseRing(colors.primary, 600)
-                Phase.Playing -> PulseRing(colors.primary.copy(alpha = 0.6f), 1800)
-                Phase.Sending -> CircularProgressIndicator(
-                    Modifier.fillMaxSize(),
-                    colors = ProgressIndicatorDefaults.colors(indicatorColor = colors.tertiary),
-                    strokeWidth = 4.dp,
-                )
-                else -> {}
-            }
-            val fill = when (phase) {
-                is Phase.Recording -> colors.primary
-                Phase.Sending -> colors.surfaceContainerHigh
-                Phase.Playing -> colors.primaryContainer
-                else -> colors.secondary
-            }
-            Box(
-                Modifier.size(108.dp).clip(CircleShape).background(fill)
-                    .border(2.dp, if (phase == Phase.Sending) colors.outlineVariant else colors.primary, CircleShape)
-                    .then(touch), // only the disc records, so swipes beside it still scroll
-                contentAlignment = Alignment.Center,
-            ) {
-                when (phase) {
-                    is Phase.Recording -> {
-                        val secs by produceState(0L, phase) {
-                            while (true) {
-                                value = (SystemClock.elapsedRealtime() - phase.since) / 1000
-                                delay(250)
-                            }
-                        }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("${secs}s", color = colors.onPrimary, style = type.numeralSmall)
-                            Text("release", color = colors.onPrimary, style = type.labelMedium)
-                        }
-                    }
-                    Phase.Sending -> Text("Sending", color = colors.onSurface, style = type.titleMedium)
-                    Phase.Playing -> Text("Playing", color = colors.onPrimaryContainer, style = type.titleMedium)
-                    else -> Text("Hold\nto talk", color = colors.onSecondary, textAlign = TextAlign.Center,
-                        style = type.titleMedium)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PulseRing(color: Color, periodMs: Int) {
-    val t by rememberInfiniteTransition(label = "pulse").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(periodMs, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "t",
-    )
-    Canvas(Modifier.fillMaxSize()) {
-        drawCircle(color.copy(alpha = color.alpha * (1 - 0.7f * t)), radius = (57 + 6 * t).dp.toPx(),
-            style = Stroke(4.dp.toPx()))
     }
 }

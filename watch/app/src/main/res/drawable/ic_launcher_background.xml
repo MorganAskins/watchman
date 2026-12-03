@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Palette ink; colours mirror Palette in MainActivity.kt. -->
+<!-- Palette ink; colours mirror watch/relay/src/main/java/watchman/relay/Palette.kt. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
