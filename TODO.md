@@ -57,7 +57,7 @@
 ## 6. Companion phone app
 - [x] Phone module `watch/phone` (Compose, owner's palette), same applicationId as the watch for the Data Layer
 - [x] Server: `GET/PUT /config` (model, memory length, voice, Linear on/off), saved to `config.json`; `GET /status`
-- [x] Phone screens: server connection, status, server settings, watch settings
+- [x] Phone screens: server connection, status, server settings, watch settings (reworked in step 8)
 - [x] Watch reads URLs/token pushed from the phone, falls back to the build's defaults
 - [ ] Confirm on the phone: Save and test → `connected`; Status shows version and the last talk (owner)
 - [ ] Confirm: change the model on the phone, ask on the watch, server log shows the new `--model` (owner)
@@ -79,3 +79,19 @@
 - [ ] Confirm: phone Bluetooth off → Ping falls back to `wifi` and says why (owner)
 - [ ] Check: phone idle for an hour (Doze) → does the relay still answer, or does it need *Unrestricted* battery?
 
+
+## 8. UX stage 2 (watch and phone flow, emulator and visual-test harness)
+- [x] `scripts/emulators.sh up|install|shots|down`: headless phone + watch emulators, placeholder-URL builds, screenshots and contact sheets
+- [x] Golden screenshots (Roborazzi) for every watch state and phone screen; verify is part of the gate
+- [x] One palette (`watch/relay/.../Palette.kt`) for both apps; WCAG AA asserted in `PaletteTest`
+- [x] Watch: talk disc only on the first screen; diagnostics on a Connection page; six distinct states; plain-word problems with Try again; tap or hold; stop playback and Replay; pushed messages as messages; permissions asked in context
+- [x] Phone: themed edge to edge; first-run setup; Home health (server, watch, relay, last talk) with auto refresh; Assistant; Connection with validation, show/hide tokens, Send to watch; bottom navigation
+- [ ] Confirm on the watch: tap vs hold feels right (400 ms threshold); haptics distinct for start, stop, answer, problem (owner)
+- [ ] Confirm: rotary bezel scrolls a long answer; nothing clipped by the real bezel (owner)
+- [ ] Confirm: TalkBack on the watch reads the disc's state and action (owner)
+- [ ] Confirm: fresh install on the watch asks for the mic only on the first talk, notifications only after the first answer or on the next open after a missed push (owner)
+- [ ] Known limit: a push that arrives before the notification permission is granted is neither shown nor buzzed; the permission is asked on the next open (owner: confirm on device)
+- [ ] Confirm: leaving mid-recording (wrist down, crown) sends nothing (owner)
+- [ ] Confirm: setup step 3 / Connection → Send to watch reaches the watch; Home shows "settings sent … ago" (owner)
+- [ ] Confirm: Home's Relay row after a talk over the phone route (owner)
+- [ ] Check: Home's auto refresh under Doze / after a long idle (owner)

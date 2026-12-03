@@ -1,4 +1,4 @@
-// Shared by the watch and phone apps: the relay's wire format and the watch's route choice. Plain Kotlin, unit-tested.
+// Shared by the watch and phone apps: the relay's wire format, the watch's route choice, and the palette. Plain Kotlin, unit-tested.
 plugins {
     id("com.android.library")
 }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No system action bar; the window is ink from the first frame (no white flash). Ink is Palette.Ink in
+     watch/relay/src/main/java/watchman/relay/Palette.kt. -->
+<resources>
+    <color name="ink">#FF160B0C</color>
+    <style name="Watchman" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ink</item>
+    </style>
+</resources>
