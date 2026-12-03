@@ -14,6 +14,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 SDK=${ANDROID_HOME:-$HOME/Android/Sdk}
 JAVA=${JAVA_HOME:-/usr/lib/jvm/java-27-openjdk}
+CLI_JAVA=/usr/lib/jvm/java-21-openjdk # the SDK's android CLI needs Java 21; Gradle and avdmanager run on $JAVA
 OUT=$REPO/watch/build/shots
 PH=http://10.0.2.2:8080
 PHONE_IMG='system-images;android-36;google_apis;x86_64'
@@ -32,12 +33,14 @@ need() {
     [[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm missing or not accessible. Inside the Claude Code sandbox it is \
 hidden: run this outside the sandbox. Otherwise add yourself to the kvm group (sudo usermod -aG kvm \$USER)."
     [[ -x $SDK/emulator/emulator ]] || die "no emulator in $SDK. Install it: \
-JAVA_HOME=/usr/lib/jvm/java-21-openjdk $SDK/cmdline-tools/latest/bin/android sdk install emulator"
+JAVA_HOME=$CLI_JAVA $SDK/cmdline-tools/latest/bin/android sdk install emulator"
     local img
     for img in "$PHONE_IMG" "$WATCH_IMG"; do
         [[ -d $SDK/${img//;//} ]] || die "system image $img missing. Install it: \
-JAVA_HOME=/usr/lib/jvm/java-21-openjdk $SDK/cmdline-tools/latest/bin/android sdk install '$img'"
+JAVA_HOME=$CLI_JAVA $SDK/cmdline-tools/latest/bin/android sdk install '$img'"
     done
+    command -v montage > /dev/null || die "ImageMagick's montage is missing (contact sheets). Install ImageMagick \
+(Arch: sudo pacman -S imagemagick)."
 }
 
 avds() {
@@ -110,7 +113,7 @@ shots() {
 case ${1:-} in
     up) need; avds; build; boot watchman_phone 5554; boot watchman_watch 5556 ;;
     install) install ;;
-    shots) shots ;;
+    shots) need; shots ;;
     down) adb_p emu kill || true; adb_w emu kill || true ;;
     *) echo "usage: scripts/emulators.sh up|install|shots|down" >&2; exit 2 ;;
 esac

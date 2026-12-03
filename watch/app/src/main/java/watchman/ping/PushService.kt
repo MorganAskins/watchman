@@ -42,6 +42,7 @@ class PushService : FirebaseMessagingService() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "push: no notification permission, message not shown")
+            notePushMissed(this)
             return
         }
         val open = PendingIntent.getActivity(this, id.hashCode(),

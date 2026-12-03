@@ -15,10 +15,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,12 +34,15 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -48,6 +54,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
@@ -114,7 +121,8 @@ private val WatchmanColors = ColorScheme(
 fun WatchTheme(content: @Composable () -> Unit) = MaterialTheme(colorScheme = WatchmanColors, content = content)
 
 // A spoken reply. message: a pushed message (heard is then empty). route: phone, wifi or bluetooth.
-data class Reply(val text: String, val heard: String, val route: String, val message: Boolean)
+// audio: false for a message whose speech failed (nothing to replay).
+data class Reply(val text: String, val heard: String, val route: String, val message: Boolean, val audio: Boolean = true)
 
 // Everything the talk screen shows. Each state has its own shape or icon, word and colour (never colour alone).
 sealed interface TalkUi {
@@ -153,8 +161,12 @@ fun TalkScreen(ui: TalkUi, onEvent: (TalkEvent) -> Unit) {
     }
     val listState = rememberTransformingLazyColumnState()
     val spec = rememberTransformationSpec()
+    // A hold that started on the Talk button keeps that button (not the disc) under the finger until release.
+    var heldFromPill by remember { mutableStateOf(false) }
     ScreenScaffold(scrollState = listState) { contentPadding ->
         TransformingLazyColumn(state = listState, contentPadding = contentPadding) {
+            // One call site, so the button keeps its gesture as it moves from Answer or Problem to Listening.
+            fun talkButton(label: String) = item(key = "talk") { TalkButton(label, ui, onEvent, spec) { heldFromPill = it } }
             when (ui) {
                 is TalkUi.Answer -> {
                     val r = ui.reply
@@ -163,7 +175,8 @@ fun TalkScreen(ui: TalkUi, onEvent: (TalkEvent) -> Unit) {
                     item { AnswerText(r.text) }
                     if (r.heard.isNotBlank()) item { Said(r.heard, spec) }
                     item { RoutePill(r.route, spec) }
-                    item {
+                    talkButton(if (r.message) "Answer" else "Talk")
+                    if (r.audio) item {
                         FilledTonalButton(onClick = { onEvent(TalkEvent.Replay) }, Modifier.transformedHeight(this, spec),
                             icon = { Icon(ImageVector.vectorResource(R.drawable.ic_replay), null) },
                             transformation = SurfaceTransformation(spec)) { Text("Replay") }
@@ -176,7 +189,7 @@ fun TalkScreen(ui: TalkUi, onEvent: (TalkEvent) -> Unit) {
                         FilledTonalButton(onClick = { onEvent(TalkEvent.Retry) }, Modifier.transformedHeight(this, spec),
                             icon = { Icon(Icons.Filled.Refresh, null) },
                             transformation = SurfaceTransformation(spec)) { Text("Try again") }
-                    }
+                    } else talkButton("Talk")
                 }
                 TalkUi.AskMic -> {
                     item { Header(ImageVector.vectorResource(R.drawable.ic_mic), "Microphone", colors.onSurface, type.titleMedium, spec) }
@@ -195,16 +208,13 @@ fun TalkScreen(ui: TalkUi, onEvent: (TalkEvent) -> Unit) {
                 }
                 else -> {}
             }
-            if (ui != TalkUi.AskMic) {
+            if (ui is TalkUi.Ready || ui is TalkUi.Listening || ui is TalkUi.Thinking || ui is TalkUi.Speaking) {
                 // Keyed, so the disc keeps its gesture across states (moving it would cancel a hold mid-press).
-                item(key = "disc") { Disc(ui, onEvent) }
+                if (heldFromPill && ui is TalkUi.Listening) talkButton("Release to send")
+                else item(key = "disc") { Disc(ui, onEvent) }
                 item(key = "caption") {
                     Text(caption(ui), edgeText(spec), colors.onSurfaceVariant, textAlign = TextAlign.Center, style = type.labelMedium)
                 }
-            }
-            if (ui is TalkUi.Speaking) {
-                item { AnswerText(ui.reply.text) }
-                if (ui.reply.heard.isNotBlank()) item { Said(ui.reply.heard, spec) }
             }
             item(key = "connection") {
                 CompactButton(
@@ -223,7 +233,6 @@ private fun caption(ui: TalkUi) = when (ui) {
     is TalkUi.Listening -> "Listening · tap to send"
     is TalkUi.Thinking -> if (ui.fetching) "Getting your message…" else "Thinking…"
     is TalkUi.Speaking -> "Speaking · tap to stop"
-    is TalkUi.Answer -> if (ui.reply.message) "Tap or hold to answer" else "Tap or hold to talk"
     else -> "Tap or hold to talk"
 }
 
@@ -256,27 +265,93 @@ private fun TransformingLazyColumnItemScope.RoutePill(route: String, spec: Trans
     }
 }
 
-// The talk control. Tap starts and a second tap sends; a hold of TAP_MS or more sends on release. Tapping while
-// speaking stops playback. A Box with raw pointer input, since Button's click handling swallows press/release.
+// The talk gesture, on the disc and on the Talk button. Tap starts and a second tap sends; a hold of TAP_MS or more
+// sends on release. Tapping while speaking stops playback. Raw pointer input, since Button's click handling swallows
+// press/release. held(true) when a press starts a talk, held(false) when that press ends.
+@Composable
+private fun Modifier.talkGesture(ui: TalkUi, onEvent: (TalkEvent) -> Unit, description: String,
+                                 held: (Boolean) -> Unit = {}): Modifier {
+    val current by rememberUpdatedState(ui)
+    val send by rememberUpdatedState(onEvent)
+    val hold by rememberUpdatedState(held)
+    val (state, action) = when (ui) {
+        is TalkUi.Listening -> "Listening, ${ui.seconds} of 30 seconds" to "Stop and send"
+        is TalkUi.Thinking -> "Thinking" to null
+        is TalkUi.Speaking -> "Speaking" to "Stop playback"
+        else -> "Ready" to "Start talking"
+    }
+    return semantics {
+        contentDescription = description
+        stateDescription = state
+        if (action == null) disabled()
+        else {
+            onClick(action) {
+                send(when (current) {
+                    is TalkUi.Listening -> TalkEvent.Stop
+                    is TalkUi.Speaking -> TalkEvent.StopPlayback
+                    else -> TalkEvent.Start
+                }); true
+            }
+            if (ui !is TalkUi.Listening && ui !is TalkUi.Speaking) onLongClick("Hold to talk") { send(TalkEvent.Start); true }
+        }
+    }.pointerInput(Unit) { // only this control listens, so swipes beside it still scroll
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val started = when (current) {
+                is TalkUi.Listening -> { send(TalkEvent.Stop); false }
+                is TalkUi.Speaking -> { send(TalkEvent.StopPlayback); false }
+                is TalkUi.Thinking, TalkUi.AskMic -> false
+                else -> { send(TalkEvent.Start); true }
+            }
+            if (started) hold(true)
+            var heldMs = 0L // stays 0 if the gesture is cancelled (the app leaving): then it counts as a tap
+            try {
+                // Consume moves so the scrolling list can't take over the hold.
+                do {
+                    val event = awaitPointerEvent()
+                    event.changes.forEach { it.consume() }
+                    val up = event.changes.none { it.pressed }
+                    if (up) heldMs = event.changes.first().uptimeMillis - down.uptimeMillis
+                } while (!up)
+            } finally {
+                if (started) hold(false)
+                // A hold sends on release; a tap keeps listening. A cancel sends nothing: onStop discards the clip.
+                if (started && heldMs >= TAP_MS) send(TalkEvent.Stop)
+            }
+        }
+    // Last in the chain, so adding it doesn't disturb the gesture. Without it a tap-started talk is stopped
+    // (and so discarded) when the screen times out mid-sentence.
+    }.then(if (ui is TalkUi.Listening) Modifier.keepScreenOn() else Modifier)
+}
+
+// The labelled Talk (or Answer) button on the Answer and Problem screens: Button's shape and colours, the disc's gesture.
+@Composable
+private fun TransformingLazyColumnItemScope.TalkButton(label: String, ui: TalkUi, onEvent: (TalkEvent) -> Unit,
+                                                       spec: TransformationSpec, held: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.transformedHeight(this, spec).graphicsLayer { with(spec) { applyContainerTransformation(scrollProgress) } }
+            .defaultMinSize(minHeight = ButtonDefaults.Height).clip(ButtonDefaults.shape)
+            .background(colors.secondary).talkGesture(ui, onEvent, label, held).padding(ButtonDefaults.ContentPadding),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(ImageVector.vectorResource(if (ui is TalkUi.Listening) R.drawable.ic_stop else R.drawable.ic_mic), null,
+            Modifier.size(ButtonDefaults.IconSize), tint = colors.onSecondary)
+        Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+        Text(label, color = colors.onSecondary, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+// The talk control on the Ready, Listening, Thinking and Speaking screens.
 @Composable
 private fun Disc(ui: TalkUi, onEvent: (TalkEvent) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    val current by rememberUpdatedState(ui)
-    val send by rememberUpdatedState(onEvent)
     val (fill, ink) = when (ui) {
         is TalkUi.Listening -> colors.primary to colors.onPrimary
         is TalkUi.Thinking -> colors.surfaceContainerHigh to colors.onSurface
         is TalkUi.Speaking -> colors.primaryContainer to colors.onPrimaryContainer
         else -> colors.secondary to colors.onSecondary
-    }
-    val (state, action) = when (ui) {
-        is TalkUi.Listening -> "Listening, ${ui.seconds} of 30 seconds" to "Stop and send"
-        is TalkUi.Thinking -> "Thinking" to null
-        is TalkUi.Speaking -> "Speaking" to "Stop playback"
-        is TalkUi.Answer -> "Answer ready" to "Start talking"
-        is TalkUi.Problem -> "Problem: ${ui.title}" to "Start talking"
-        else -> "Ready" to "Start talking"
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Box(Modifier.size(132.dp), contentAlignment = Alignment.Center) {
@@ -297,42 +372,7 @@ private fun Disc(ui: TalkUi, onEvent: (TalkEvent) -> Unit) {
             Box(
                 Modifier.size(108.dp).clip(CircleShape).background(fill)
                     .border(2.dp, if (ui is TalkUi.Thinking) colors.outlineVariant else colors.primary, CircleShape)
-                    .semantics {
-                        contentDescription = "Talk"
-                        stateDescription = state
-                        if (action == null) disabled()
-                        else onClick(action) {
-                            send(when (current) {
-                                is TalkUi.Listening -> TalkEvent.Stop
-                                is TalkUi.Speaking -> TalkEvent.StopPlayback
-                                else -> TalkEvent.Start
-                            }); true
-                        }
-                    }
-                    .pointerInput(Unit) { // only the disc listens, so swipes beside it still scroll
-                        awaitEachGesture {
-                            val down = awaitFirstDown()
-                            val started = when (current) {
-                                is TalkUi.Listening -> { send(TalkEvent.Stop); false }
-                                is TalkUi.Speaking -> { send(TalkEvent.StopPlayback); false }
-                                is TalkUi.Thinking, TalkUi.AskMic -> false
-                                else -> { send(TalkEvent.Start); true }
-                            }
-                            var heldMs = Long.MAX_VALUE // stays so if the gesture is cancelled: then always stop
-                            try {
-                                // Consume moves so the scrolling list can't take over the hold.
-                                do {
-                                    val event = awaitPointerEvent()
-                                    event.changes.forEach { it.consume() }
-                                    val up = event.changes.none { it.pressed }
-                                    if (up) heldMs = event.changes.first().uptimeMillis - down.uptimeMillis
-                                } while (!up)
-                            } finally {
-                                // A hold sends on release; a tap keeps listening. On cancel (recreation) the mic is freed.
-                                if (started && heldMs >= TAP_MS) send(TalkEvent.Stop)
-                            }
-                        }
-                    },
+                    .talkGesture(ui, onEvent, "Talk"),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {

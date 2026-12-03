@@ -368,15 +368,19 @@ of the list (Ping, the two URLs, the last problem's raw detail; *Back* or the ba
 
 - **Six states**, each with its own shape or icon, word and colour (never colour alone): *Ready* (orange disc, mic,
   "Talk"), *Listening* (yellow disc, seconds, a ring that fills to the 30 s limit), *Thinking* (spinner), *Speaking*
-  (plum disc, "Stop", pulsing ring), *Answer* (the answer as the main scrollable text, rotary too; "You said …" under
-  it, a *via phone / Wi-Fi / Bluetooth* pill and *Replay*) and *Problem* (warning, plain words, the remedy and *Try
-  again*: "Can't reach the server — check the phone is nearby", "Didn't hear anything", …).
+  (plum disc, "Stop", pulsing ring; the text follows in Answer), *Answer* (the answer as the main scrollable text,
+  rotary too; "You said …" under it, a *Talk* button, a *via phone / Wi-Fi / Bluetooth* pill and *Replay*) and
+  *Problem* (warning, plain words, the remedy and *Try again*, or *Talk* when retrying can't help: "Can't reach the
+  server — check the phone is nearby", "Didn't hear anything", …).
 - **Talking:** hold the disc and release to send, or tap once to start and tap again to send (a press shorter than
-  400 ms is a tap). Tapping while it speaks stops playback. Haptics differ for start, stop, answer and problem;
+  400 ms is a tap). From an answer or a problem, the *Talk* button works the same way: tap to start, or hold and
+  release to send. Tapping while it speaks stops playback. Leaving the app mid-recording discards the clip (the screen stays on while listening, so a timeout cannot do that). Haptics differ for start, stop, answer and problem;
   TalkBack reads the disc's state ("Listening, 12 of 30 seconds") and action.
 - **Permissions in context:** the first talk explains the microphone, then asks (*Allow* / *Not now*); notifications
-  are asked once, after the first answer. Nothing is asked at launch.
-- **Pushed messages** show as *New message* with the text, *Replay* and "Tap or hold to answer".
+  are asked once, after the first answer or message, or on the next open after a push arrived without permission.
+  Nothing is asked cold at launch.
+- **Pushed messages** show as *New message* with the text, an *Answer* button (tap or hold) and *Replay* (no *Replay*
+  when the message came without audio).
 - Debug builds keep the canned-state hook for screenshots: `adb shell am start -n watchman.ping/.MainActivity --es
   state <name>` with `ready askmic listening thinking fetching speaking answer message problem silence micdenied
   connection` (the old `idle recording sending playing error ping` still work). The phone has `--es screen

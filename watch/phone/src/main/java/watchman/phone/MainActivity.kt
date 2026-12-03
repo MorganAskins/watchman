@@ -28,6 +28,7 @@ import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,13 +87,25 @@ private fun HomeRoute(prefs: SharedPreferences, onFix: () -> Unit) {
     var home by remember { mutableStateOf<Home?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    suspend fun load() { home = withContext(Dispatchers.IO) { loadHome(context, prefs) } }
+    // Every refresh, the loop's and a pull's, runs in this one job, so an older load can't overwrite a newer one.
+    val loop = remember { arrayOfNulls<Job>(1) }
+    fun restart(pull: Boolean) {
+        loop[0]?.cancel()
+        loop[0] = scope.launch {
+            refreshing = pull
+            while (true) {
+                home = withContext(Dispatchers.IO) { loadHome(context, prefs) }
+                refreshing = false
+                delay(REFRESH_MS)
+            }
+        }
+    }
     // While visible: now, then every REFRESH_MS; stops when the app goes to the background.
     LifecycleResumeEffect(Unit) {
-        val job = scope.launch { while (true) { load(); delay(REFRESH_MS) } }
-        onPauseOrDispose { job.cancel() }
+        restart(false)
+        onPauseOrDispose { loop[0]?.cancel() }
     }
-    HomeScreen(home, refreshing, onRefresh = { scope.launch { refreshing = true; load(); refreshing = false } }, onFix = onFix)
+    HomeScreen(home, refreshing, onRefresh = { restart(true) }, onFix = onFix)
 }
 
 @Composable
@@ -331,8 +344,8 @@ private fun call(prefs: SharedPreferences, method: String, path: String, body: S
     for ((route, base) in bases(prefs)) {
         try {
             return request(base + path, route, method, prefs.str("token", ""), body)
-        } catch (e: IOException) {
-            failure = e
+        } catch (e: Exception) { // a malformed address (port out of range) throws IllegalArgumentException, not IOException
+            failure = e as? IOException ?: IOException(e)
         }
     }
     throw failure

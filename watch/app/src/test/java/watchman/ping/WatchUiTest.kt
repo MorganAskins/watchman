@@ -21,6 +21,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -46,6 +48,7 @@ class WatchUiTest {
     private var plays = 0
     private var playUntilStopped = false
     private var playCancelled = false
+    private var pingHangs = false
     private lateinit var vm: TalkViewModel
     private var scenario: ActivityScenario<ComponentActivity>? = null
 
@@ -65,14 +68,14 @@ class WatchUiTest {
                 plays++
                 if (playUntilStopped) try { awaitCancellation() } finally { playCancelled = true }
             },
-            pinger = { Triple(true, "200 pong · phone", "via phone Pixel 9/ping") },
+            pinger = { if (pingHangs) awaitCancellation(); Triple(true, "200 pong · phone", "via Pixel 9 (phone)") },
         )
         scenario = host { WatchTheme { WatchApp(vm) } }
     }
 
     private fun answer(result: Result<Response>) {
         compose.waitUntil(5_000) { sends.any { !it.second.isCompleted } }
-        sends.last { !it.second.isCompleted }.second.complete(Outcome("phone", "via phone Pixel 9/talk", result))
+        sends.last { !it.second.isCompleted }.second.complete(Outcome("phone", "via Pixel 9 (phone)", result))
     }
 
     private fun spoken(vararg headers: Pair<String, String>) =
@@ -187,7 +190,88 @@ class WatchUiTest {
         answer(spoken("X-Text" to "Build%20finished"))
         shows("New message")
         shows("Build finished")
-        shows("Tap or hold to answer")
         assertEquals("/message/" + "0".repeat(32), sends.single().first.path)
+        click("Answer") // tap to start, then the disc's tap sends
+        shows("Listening")
+        disc().performClick()
+        shows("Thinking…")
+        assertEquals("/talk", sends[1].first.path)
+    }
+
+    // The labelled Talk button after an answer keeps hold-to-talk: it stays under the finger until release.
+    @Test fun holdOnTheTalkButtonRecordsAndReleaseSends() {
+        open()
+        talk()
+        answer(talkReply)
+        shows("Mild and dry")
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Talk"))
+        disc().performTouchInput { down(center) } // the button, labelled Talk: the disc is gone after an answer
+        shows("Listening")
+        // Still the button, not the disc, under the finger.
+        compose.onNodeWithContentDescription("Release to send").performTouchInput { advanceEventTime(600); up() }
+        shows("Thinking…")
+        assertEquals(2, sends.size)
+    }
+
+    @Test fun aMessageWithoutAudioOffersNoReplay() {
+        open()
+        talk()
+        answer(talkReply)
+        shows("Mild and dry")
+        compose.runOnIdle { vm.message(ctx, "0".repeat(32)) }
+        answer(Result.success(Response(503, mapOf("X-Text" to "Build%20finished"), "no voice".toByteArray())))
+        shows("Build finished")
+        assertTrue(runCatching { compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Replay")) }.isFailure)
+        compose.runOnIdle { vm.replay() }
+        compose.waitForIdle()
+        assertEquals(1, plays)
+    }
+
+    @Test fun leavingMidRecordingSendsNothing() {
+        open()
+        disc().performTouchInput { down(center) }
+        shows("Listening")
+        disc().performTouchInput { advanceEventTime(600); cancel() } // the system cancels the press as the app leaves
+        shows("Listening")
+        compose.runOnIdle { vm.discard() } // MainActivity.onStop
+        shows("Tap or hold to talk")
+        assertEquals(0, sends.size)
+    }
+
+    @Test fun tooLongOffersTalkNotRetry() {
+        open()
+        talk()
+        answer(Result.success(Response(413, emptyMap(), "too long".toByteArray())))
+        shows("That was too long")
+        assertTrue(runCatching { compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Try again")) }.isFailure)
+        click("Talk")
+        shows("Listening")
+        assertEquals(1, sends.size)
+    }
+
+    @Test fun talkCutsShortAPing() {
+        pingHangs = true
+        open()
+        click("Connection")
+        click("Ping")
+        shows("Checking…")
+        click("Back")
+        disc().performClick()
+        shows("Listening")
+    }
+
+    @Test fun noNotificationAskAtLaunch() {
+        open()
+        compose.waitForIdle()
+        scenario!!.onActivity { assertNull(shadowOf(it).lastRequestedPermission) }
+    }
+
+    @Test fun missedPushAsksForNotificationsOnNextOpen() {
+        notePushMissed(ctx)
+        open()
+        compose.waitForIdle()
+        scenario!!.onActivity {
+            assertTrue(Manifest.permission.POST_NOTIFICATIONS in shadowOf(it).lastRequestedPermission.requestedPermissions)
+        }
     }
 }

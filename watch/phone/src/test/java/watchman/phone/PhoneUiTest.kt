@@ -130,6 +130,15 @@ class PhoneUiTest {
         shows("via home network")
     }
 
+    @Test fun aMalformedAddressFallsBackInsteadOfCrashing() {
+        // Port out of range: the JDK throws IllegalArgumentException, not IOException. Home's auto-refresh was the crash.
+        open(tailnet = "http://127.0.0.1:99999", home = base)
+        shows("Connected · version")
+        tab("Connection")
+        click("Save and test")
+        shows("via home network")
+    }
+
     @Test fun homeShowsServerHealthAndStageTimes() {
         open()
         shows("version 0.3.1")

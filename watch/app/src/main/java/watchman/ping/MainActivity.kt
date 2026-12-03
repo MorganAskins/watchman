@@ -72,6 +72,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Leaving the app (wrist down, crown) mid-recording throws the clip away rather than sending it.
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) vm.discard()
+    }
+
     // A notification tap while the activity is already open (singleTop).
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -97,6 +103,7 @@ internal class TalkViewModel(
     var pingResult by mutableStateOf<Triple<Boolean, String, String>?>(null) // ok, status, detail
         private set
     private var job: Job? = null // the talk, message, replay or ping in flight
+    private var pingJob: Job? = null
     private var playJob: Job? = null
     private var tick: Job? = null
     private var recorder: MediaRecorder? = null
@@ -122,7 +129,8 @@ internal class TalkViewModel(
             pingResult = r
             val (_, status, detail) = r
             Log.i(TAG, if (detail.isEmpty()) status else "$status: $detail")
-        }.apply { invokeOnCompletion { if (it is CancellationException) pingResult = null } } // cut short by a message tap
+        }.apply { invokeOnCompletion { if (it is CancellationException) pingResult = null } } // cut short by a talk or message tap
+            .also { pingJob = it }
     }
 
     fun askMic() { ui = TalkUi.AskMic }
@@ -135,6 +143,7 @@ internal class TalkViewModel(
 
     // True only if the mic is now recording.
     fun start(context: Context): Boolean {
+        if (pingJob?.isActive == true) { pingJob?.cancel(); closeRelay() } // a talk outranks a ping, as a message tap does
         if (busy) return false
         lastRequest = null
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
@@ -186,6 +195,17 @@ internal class TalkViewModel(
             reply(context, Request("POST", "/talk", mapOf("Content-Type" to CLIP_TYPE), clip))
             fetchWaiting(context)
         }
+    }
+
+    // Drops a recording without sending it. A message tapped meanwhile still waits for the next talk.
+    fun discard() {
+        val r = recorder ?: return
+        recorder = null
+        limit?.cancel()
+        tick?.cancel()
+        runCatching { r.stop() }
+        r.release()
+        ui = TalkUi.Ready
     }
 
     // A pushed message, fetched and played like a talk reply. A tap means now: it cuts short a ping, fetch or
@@ -240,7 +260,9 @@ internal class TalkViewModel(
             // A message whose speech failed: show its text as the answer.
             if (text.isNotEmpty()) {
                 lastProblem = "${errorStatus(e)} no audio · ${out.route}"
-                ui = TalkUi.Answer(Reply(text, "", out.route, message = true))
+                lastReply = null // nothing to replay: this message has no audio
+                lastFile = null
+                ui = TalkUi.Answer(Reply(text, "", out.route, message = true, audio = false))
             } else problem(problemFor(e, req.path), "${errorStatus(e)} · ${out.route}\n${errorDetail(out.where, e)}")
         }
     }
@@ -281,7 +303,7 @@ internal class TalkViewModel(
             "micdenied" -> micDenied()
             "ping", "connection" -> {
                 showConnection = true
-                pingResult = Triple(true, "200 pong · phone", "via phone Pixel 9/ping")
+                pingResult = Triple(true, "200 pong · phone", "via Pixel 9 (phone)")
             }
         }
     }
@@ -318,7 +340,8 @@ private suspend fun play(file: File) = suspendCancellableCoroutine { cont ->
 
 
 // The talk screen or the Connection page, with the permissions asked in context: the microphone on the first talk
-// (after an explainer), notifications once after the first answer. Never at launch.
+// (after an explainer), notifications once after the first answer, or on the next open after a push arrived without
+// the permission. Never cold at launch.
 @Composable
 internal fun WatchApp(vm: TalkViewModel) {
     val ctx = LocalContext.current.applicationContext
@@ -329,7 +352,7 @@ internal fun WatchApp(vm: TalkViewModel) {
     fun start() { if (granted(Manifest.permission.RECORD_AUDIO)) vm.start(ctx) else vm.askMic() }
     val answered = vm.ui is TalkUi.Answer
     LaunchedEffect(answered) {
-        if (answered && Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS) && firstNotificationAsk(ctx))
+        if ((answered || pushMissed(ctx)) && Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS) && firstNotificationAsk(ctx))
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
     BackHandler(vm.showConnection) { vm.showConnection = false }
