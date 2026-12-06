@@ -82,7 +82,7 @@ fun relayable(method: String, path: String) = when (method) {
 }
 
 private val REQUEST_HEADERS = setOf("content-type", "accept", "authorization")
-private val RESPONSE_HEADERS = setOf("content-type", "x-transcript", "x-answer", "x-text", "server-timing")
+private val RESPONSE_HEADERS = setOf("content-type", "x-transcript", "x-answer", "x-text", "x-confirm", "server-timing")
 
 fun forwardRequestHeaders(h: Map<String, String>) = h.mapKeys { it.key.lowercase() }.filterKeys { it in REQUEST_HEADERS }
 fun forwardResponseHeaders(h: Map<String, String>) = h.mapKeys { it.key.lowercase() }.filterKeys { it in RESPONSE_HEADERS }

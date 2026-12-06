@@ -39,6 +39,7 @@ by voice.
 - `POST /talk`: audio clip from the watch → reply audio (WAV); transcript and answer in the
   `X-Transcript` / `X-Answer` headers (percent-encoded UTF-8), stage times in `Server-Timing`.
   `Accept: audio/ogg` → Ogg Opus instead (mono 24 kbps, an `encode` stage in `Server-Timing`); WAV if encoding fails
+  `X-Confirm: 1` when the reply is a hand-off summary awaiting a spoken yes/no (see *Hand-offs*)
 - `POST /prompt`: from a service: `{ service, message, choices?, callback, ttl }`
   → watchman speaks it on the watch; the answer goes to `callback`
 - `POST /notify`: from a service (bearer `WATCHMAN_NOTIFY_TOKEN`): `{ "text" }` (1–1000 characters)
@@ -425,3 +426,42 @@ images fail with the command that fixes them.
 
 **What emulators cannot cover** (the two are not paired): the phone relay and *Send to watch* (Wearable Data Layer),
 the real microphone and speaker, haptics, the rotary bezel, and Doze. Those are on-device checks in TODO.md.
+
+## Hand-offs (changes go to Jeeves)
+
+Watchman never changes anything itself. A spoken request that would change something ("comment looks good on
+PR 12", "move BEE-279 to Done", "post in #general that I'm late") is handed to the Jeeves bot through the Orca CLI,
+after a spoken yes.
+
+1. **The hand-off tool.** The system prompt (`HANDOFF` in `src/claude.rs`) tells Claude to answer such a request with
+   only `{"handoff": {"summary": "I'll …", "request": "…"}}` after any read-only lookups it needs. It is a reply format,
+   not a callable tool, so Claude has no way to make the change; the server acts on it (`src/handoff.rs`).
+2. **Confirmation.** `/talk` speaks the summary plus "Shall I send that to Jeeves? Say yes or no." and sets
+   `X-Confirm: 1`. The watch then records for 4 s on its own (tap to send sooner) and sends that as the next `/talk`.
+   The server keeps the hand-off for 60 s and the next talk uses it up, whatever it says: a clear yes (yes, yeah,
+   okay, send it…) sends it; a no (no, don't, cancel, wait… wins over a yes), silence or anything else sends nothing
+   and says so; a yes after 60 s gets "That request timed out, so nothing was sent." Claude is not asked in between.
+3. **Sending.** On yes the server runs, with each value as its own argument (no shell):
+   ```sh
+   orca orchestration send --environment local --to bot:Jeeves --chat new --type handoff \
+     --subject 'Watch: <summary>' --body '<request, the words heard, the confirmed summary, how to report back>'
+   ```
+   `WATCHMAN_ORCA` overrides the `orca` binary path. The server must run as the owner, outside any sandbox, so
+   the CLI can reach Orca; if `orca` fails, the watch hears "I couldn't reach Jeeves, so nothing was sent."
+4. **Result back.** The hand-off tells Jeeves to report on the watch through the existing push path, `POST /notify`
+   on this host (port from `WATCHMAN_ADDR`, default 8080): the watch vibrates/chimes and reads the text.
+   Jeeves runs:
+   ```sh
+   curl -sS -H "Authorization: Bearer $WATCHMAN_NOTIFY_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"text":"Commented on PR 12."}' http://127.0.0.1:8080/notify
+   ```
+   The token never goes into the hand-off message: put the same `WATCHMAN_NOTIFY_TOKEN` the server runs with into
+   Jeeves's environment. `/notify` needs `WATCHMAN_FCM_SA` and a registered watch (see *Push*).
+
+Tests: `cargo test` covers the reply format, yes/no parsing, the Orca arguments (with a fake `orca` script) and the
+confirm/deny/timeout flow; `WatchUiTest.handoffSummaryListensForTheYesNo` covers the watch listening after a summary.
+
+**Try it on the watch:** start the server as above (with `WATCHMAN_NOTIFY_TOKEN` and `WATCHMAN_FCM_SA` set), install
+the new watch build, then say "comment 'looks good' on watchman pull request 4". The watch speaks the summary and
+shows *Listening*; say "yes". It answers "Sent to Jeeves…", a new Jeeves chat opens in Orca, and when Jeeves is done
+the watch buzzes with the result. Say "no" (or nothing) instead and nothing is sent.

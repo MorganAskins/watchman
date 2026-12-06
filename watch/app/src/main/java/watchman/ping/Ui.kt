@@ -121,8 +121,9 @@ private val WatchmanColors = ColorScheme(
 fun WatchTheme(content: @Composable () -> Unit) = MaterialTheme(colorScheme = WatchmanColors, content = content)
 
 // A spoken reply. message: a pushed message (heard is then empty). route: phone, wifi or bluetooth.
-// audio: false for a message whose speech failed (nothing to replay).
-data class Reply(val text: String, val heard: String, val route: String, val message: Boolean, val audio: Boolean = true)
+// audio: false for a message whose speech failed (nothing to replay). confirm: a hand-off summary awaiting a spoken yes/no.
+data class Reply(val text: String, val heard: String, val route: String, val message: Boolean, val audio: Boolean = true,
+                 val confirm: Boolean = false)
 
 // Everything the talk screen shows. Each state has its own shape or icon, word and colour (never colour alone).
 sealed interface TalkUi {

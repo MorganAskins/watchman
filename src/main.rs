@@ -1,6 +1,7 @@
 mod claude;
 mod config;
 mod fcm;
+mod handoff;
 mod speech;
 
 use axum::{
@@ -44,6 +45,9 @@ struct AppState {
     last_talk: Shared<Option<(Instant, String)>>,                // when, Server-Timing of the last /talk
     fcm: Option<Arc<fcm::Fcm>>,                                  // None: WATCHMAN_FCM_SA unset
     messages: Arc<std::sync::Mutex<VecDeque<(String, Message)>>>, // (id, message), newest last
+    pending: Shared<Option<handoff::Pending>>,                   // a hand-off waiting for its spoken yes/no
+    orca: Arc<str>,                                              // WATCHMAN_ORCA, default `orca`
+    notify_url: Arc<str>,                                        // where Jeeves reports back: this server's /notify
 }
 
 // Text and its WAV, synthesized once: by the warm-up after the push, or by the first fetch.
@@ -68,7 +72,16 @@ fn state(convo: Arc<claude::Conversation>) -> AppState {
         last_talk: Default::default(),
         fcm: std::env::var_os("WATCHMAN_FCM_SA").filter(|v| !v.is_empty()).map(|p| Arc::new(fcm::Fcm::new(p.into()))),
         messages: Default::default(),
+        pending: Default::default(),
+        orca: std::env::var("WATCHMAN_ORCA").ok().filter(|v| !v.is_empty()).unwrap_or("orca".into()).into(),
+        notify_url: notify_url(&std::env::var("WATCHMAN_ADDR").unwrap_or_default()).into(),
     }
+}
+
+// This server's /notify on the loopback, for a caller on the same host (Jeeves).
+fn notify_url(addr: &str) -> String {
+    let port = addr.rsplit(':').next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).unwrap_or("8080");
+    format!("http://127.0.0.1:{port}/notify")
 }
 
 fn app_with(state: AppState) -> Router {
@@ -315,10 +328,22 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path, ogg: bool) 
         timed(&mut times, "convert", speech::to_wav(clip, wav)).await.map_err(|e| ("convert", e))?;
         let question = timed(&mut times, "stt", speech::transcribe(wav)).await.map_err(|e| ("stt", e))?;
         headers.push((HeaderName::from_static("x-transcript"), pct(&question)));
-        let answer = if question.is_empty() {
-            "Sorry, I didn't catch that.".to_string()
-        } else {
-            timed(&mut times, "llm", claude::ask(&s.convo, &question, &cfg)).await.map_err(|e| ("llm", e))?
+        let answer = match confirmation(s, &question).await {
+            Some(said) => said,
+            None if question.is_empty() => "Sorry, I didn't catch that.".to_string(),
+            None => {
+                let a = timed(&mut times, "llm", claude::ask(&s.convo, &question, &cfg)).await.map_err(|e| ("llm", e))?;
+                match handoff::parse(&a) {
+                    Some(h) => {
+                        let ask = format!("{} Shall I send that to Jeeves? Say yes or no.", h.summary);
+                        let until = Instant::now() + handoff::CONFIRM_WINDOW;
+                        *s.pending.lock().await = Some(handoff::Pending { handoff: h, heard: question.clone(), until });
+                        headers.push((HeaderName::from_static("x-confirm"), "1".into())); // the watch records the yes/no
+                        ask
+                    }
+                    None => a,
+                }
+            }
         };
         // Headers have size limits; the full answer is in the audio.
         headers.push((HeaderName::from_static("x-answer"), pct(&cap(&answer, ANSWER_HEADER_CHARS))));
@@ -344,6 +369,30 @@ async fn answer(s: &AppState, clip: &Path, wav: &Path, reply: &Path, ogg: bool) 
             (status, headers_map(headers), format!("{stage} failed: {e}\n")).into_response()
         }
     }
+}
+
+// The answer to a hand-off's "shall I send that?", or None when no hand-off was waiting (the question goes to Claude).
+// A waiting hand-off is used up by the next talk, whatever it says; only a clear yes in time sends it.
+async fn confirmation(s: &AppState, heard: &str) -> Option<String> {
+    let p = s.pending.lock().await.take()?;
+    let reply = handoff::reply(heard);
+    if Instant::now() > p.until {
+        return (reply == handoff::Reply::Yes).then(|| "That request timed out, so nothing was sent.".into());
+    }
+    Some(match reply {
+        handoff::Reply::Yes => match handoff::send(&s.orca, &p.handoff, &p.heard, &s.notify_url).await {
+            Ok(()) => {
+                println!("talk: handed off to Jeeves: {:?}", p.handoff.request);
+                "Sent to Jeeves. You'll get a message when it's done.".into()
+            }
+            Err(e) => {
+                eprintln!("talk: hand-off failed: {e}");
+                "I couldn't reach Jeeves, so nothing was sent.".into()
+            }
+        },
+        handoff::Reply::No => "Okay, nothing was sent.".into(),
+        handoff::Reply::Unclear => "I didn't hear a yes, so nothing was sent.".into(),
+    })
 }
 
 // Settings the phone app edits; see config.rs.
@@ -520,6 +569,9 @@ mod tests {
             last_talk: Default::default(),
             fcm: fcm.then(|| Arc::new(fcm::Fcm::new("/nonexistent".into()))),
             messages: Default::default(),
+            pending: Default::default(),
+            orca: "/nonexistent/orca".into(),
+            notify_url: "http://127.0.0.1:8080/notify".into(),
         }
     }
 
@@ -796,5 +848,46 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
         assert_ne!(a, b);
+    }
+
+    fn pending(s: &AppState, until: Instant) {
+        let handoff = handoff::Handoff { summary: "I'll move BEE two seventy-nine to Done.".into(), request: "Move BEE-279 to Done.".into() };
+        *s.pending.try_lock().unwrap() = Some(handoff::Pending { handoff, heard: "close BEE-279".into(), until });
+    }
+
+    #[tokio::test]
+    async fn confirmation_sends_only_on_a_timely_yes() {
+        let mut s = test_state("confirm", None, false);
+        let (bin, log) = handoff::fake_orca(&s.dir.join("bin"), 0);
+        s.orca = bin.into();
+        let soon = || Instant::now() + Duration::from_secs(60);
+        assert_eq!(confirmation(&s, "yes").await, None); // nothing waiting: an ordinary question
+        for (said, answer) in [("No.", "Okay, nothing was sent."), ("", "I didn't hear a yes, so nothing was sent."),
+                               ("what's the weather", "I didn't hear a yes, so nothing was sent.")] {
+            pending(&s, soon());
+            assert_eq!(confirmation(&s, said).await.unwrap(), answer);
+            assert!(s.pending.lock().await.is_none() && !log.exists(), "{said:?}");
+        }
+        pending(&s, Instant::now() - Duration::from_secs(1));
+        assert_eq!(confirmation(&s, "yes").await.unwrap(), "That request timed out, so nothing was sent.");
+        pending(&s, Instant::now() - Duration::from_secs(1));
+        assert_eq!(confirmation(&s, "what time is it").await, None); // expired and not a yes: goes to Claude
+        assert!(!log.exists());
+        pending(&s, soon());
+        assert_eq!(confirmation(&s, "Yes, send it.").await.unwrap(), "Sent to Jeeves. You'll get a message when it's done.");
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.contains("bot:Jeeves\n") && args.contains("Do this: Move BEE-279 to Done."), "{args}");
+        assert_eq!(confirmation(&s, "yes").await, None); // used up
+        s.orca = "/nonexistent/orca".into();
+        pending(&s, soon());
+        assert_eq!(confirmation(&s, "yes").await.unwrap(), "I couldn't reach Jeeves, so nothing was sent.");
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn notify_url_uses_the_listen_port() {
+        assert_eq!(notify_url("0.0.0.0:9000"), "http://127.0.0.1:9000/notify");
+        assert_eq!(notify_url("[::]:8081"), "http://127.0.0.1:8081/notify");
+        assert_eq!(notify_url(""), "http://127.0.0.1:8080/notify");
     }
 }

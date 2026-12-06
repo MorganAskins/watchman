@@ -1,5 +1,6 @@
 // Claude via one long-lived Claude Code CLI process (`claude -p` in stream-json mode), signed in as
-// the owner: no API key on the server. Its only tool is Linear, read-only (off in config: no tools).
+// the owner: no API key on the server. Its only tool is Linear, read-only (off in config: no tools); changes are
+// handed off to Jeeves (see handoff.rs).
 use crate::config::Config;
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -10,8 +11,12 @@ use tokio::sync::Mutex;
 
 // Model is in config: haiku is the fastest alias (~1.9 s per call on the server vs ~3.3 s for sonnet).
 const VOICE: &str = r#"You are a voice assistant on a smartwatch. Your reply is spoken aloud: one or two short sentences, plain words, no markdown, lists, links or emoji. Say numbers and issue IDs the way a person would: BEE-279 is "BEE two seventy-nine"."#;
-const NO_TOOLS: &str = "You have no tools: you cannot look anything up or change anything. When asked for something you can't do, say so plainly in one sentence.";
-const LINEAR: &str = r#"You can look things up in Linear, read-only, and nothing else: you cannot create, change or delete anything. When asked for something you can't do, say so plainly in one sentence.
+const NO_TOOLS: &str = "You have no tools to look anything up. When asked for something you can't do, say so plainly in one sentence.";
+// The hand-off "tool" is a reply format the server acts on (after a spoken yes), so the model can't make the change itself.
+const HANDOFF: &str = r#"You never change anything yourself. When the owner asks for something that would change something (comment on a pull request, create or move a Linear issue, post or send a message, and so on), hand it off to Jeeves, the owner's assistant bot: reply with only this JSON and nothing else:
+{"handoff": {"summary": "One short spoken sentence of exactly what will be done, starting with I'll, e.g. I'll move BEE two seventy-nine to Done.", "request": "The full request for Jeeves, with every detail needed: service, account or repo, issue or PR id, exact text to post."}}
+Look up what you need first so the request is exact. Never hand off a question you can answer. The owner will be asked to confirm before anything is sent."#;
+const LINEAR: &str = r#"You can look things up in Linear, read-only, and nothing else. When asked for something you can't do, say so plainly in one sentence.
 Linear tool: mcp__wrappers__linear_gql_read with {"account": NAME, "args": [GRAPHQL_QUERY]} or {"account": NAME, "args": [QUERY, VARIABLES_JSON]}. Queries only, never a mutation. Errors come back in the "errors" array.
 Accounts: "alvearics" (company-wide, team BEE) and "armada" (team ARM). Pick by issue prefix (BEE- is alvearics, ARM- is armada) or by team name. When it isn't clear which (for example "what's assigned to me"), query both and combine the answers.
 Useful queries:
@@ -45,7 +50,7 @@ fn mcp_config() -> String {
 }
 
 fn args(model: &str, linear: bool) -> Vec<String> {
-    let system = format!("{VOICE}\n{}", if linear { LINEAR } else { NO_TOOLS });
+    let system = format!("{VOICE}\n{}\n{HANDOFF}", if linear { LINEAR } else { NO_TOOLS });
     // No built-in tools, no user/project settings or hooks, only our MCP server (if any), nothing saved.
     let mut a: Vec<String> = ["-p", "--model", model, "--system-prompt", &system]
         .into_iter()
@@ -200,7 +205,8 @@ mod tests {
         assert_eq!(after("--tools"), "");
         assert!(a.contains(&"--strict-mcp-config".into()));
         assert!(!a.iter().any(|x| x == "--mcp-config" || x == "--allowedTools"));
-        assert!(after("--system-prompt").contains("You have no tools") && !after("--system-prompt").contains("Linear"));
+        let sys = after("--system-prompt");
+        assert!(sys.contains("You have no tools") && !sys.contains("Linear tool") && sys.contains(r#"{"handoff""#));
     }
 
     #[test]
