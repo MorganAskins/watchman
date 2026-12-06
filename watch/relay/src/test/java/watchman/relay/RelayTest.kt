@@ -70,9 +70,9 @@ class RelayTest {
     @Test fun forwardedHeadersAreFiltered() {
         val req = forwardRequestHeaders(mapOf("Content-Type" to "a", "Accept" to "b", "Authorization" to "Bearer t", "Host" to "evil", "Cookie" to "c"))
         assertEquals(setOf("content-type", "accept", "authorization"), req.keys)
-        val resp = forwardResponseHeaders(mapOf("Content-Type" to "audio/ogg", "X-Transcript" to "t", "X-Answer" to "a", "X-Text" to "x",
+        val resp = forwardResponseHeaders(mapOf("Content-Type" to "audio/ogg", "X-Transcript" to "t", "X-Answer" to "a", "X-Text" to "x", "X-Confirm" to "1",
             "Server-Timing" to "s", "Set-Cookie" to "no", "Content-Length" to "9"))
-        assertEquals(setOf("content-type", "x-transcript", "x-answer", "x-text", "server-timing"), resp.keys)
+        assertEquals(setOf("content-type", "x-transcript", "x-answer", "x-text", "x-confirm", "server-timing"), resp.keys)
     }
 
     @Test fun phoneFirstThenTheDirectRoute() {

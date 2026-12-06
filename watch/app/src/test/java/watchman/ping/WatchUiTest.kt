@@ -3,6 +3,7 @@ package watchman.ping
 import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
@@ -118,6 +119,19 @@ class WatchUiTest {
         shows("Mild and dry")
         shows("You said “what's the weather”")
         assertEquals("/talk", sends.single().first.path)
+    }
+
+    @Test fun handoffSummaryListensForTheYesNo() {
+        open()
+        talk()
+        answer(spoken("X-Transcript" to "close%20BEE-279", "X-Answer" to "I%27ll%20move%20it%20to%20Done.", "X-Confirm" to "1"))
+        shows("Listening") // after the summary plays, without a tap
+        disc().performClick()
+        compose.waitUntil(5_000) { shadowOf(Looper.getMainLooper()).idle(); sends.size == 2 } // the clip read resumes on main
+        assertEquals("/talk", sends[1].first.path)
+        answer(talkReply) // an ordinary reply: no further listening
+        shows("Mild and dry")
+        assertEquals(2, sends.size)
     }
 
     @Test fun holdRecordsAndReleaseSends() {

@@ -45,6 +45,7 @@ import kotlin.coroutines.resumeWithException
 internal const val TAG = "watchman"
 private const val CLIP_TYPE = "audio/mp4"
 private const val MAX_RECORDING_MS = 30_000L // the server also cuts clips at 30 s
+private const val CONFIRM_MS = 4_000L // the spoken yes/no after a hand-off summary; silence means no
 // The activity is exported (launcher), so an id extra from another app is untrusted.
 internal val MESSAGE_ID = Regex("[0-9a-f]{32}")
 
@@ -145,6 +146,11 @@ internal class TalkViewModel(
     fun start(context: Context): Boolean {
         if (pingJob?.isActive == true) { pingJob?.cancel(); closeRelay() } // a talk outranks a ping, as a message tap does
         if (busy) return false
+        return record(context, MAX_RECORDING_MS)
+    }
+
+    // Starts the mic without the busy check, so a reply can open the yes/no recording from inside its own job.
+    private fun record(context: Context, maxMs: Long): Boolean {
         lastRequest = null
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
             else @Suppress("DEPRECATION") MediaRecorder()
@@ -172,7 +178,7 @@ internal class TalkViewModel(
                 ui = TalkUi.Listening(((SystemClock.elapsedRealtime() - since) / 1000).toInt().coerceAtMost(30))
             }
         }
-        limit = viewModelScope.launch { delay(MAX_RECORDING_MS); stop(context) }
+        limit = viewModelScope.launch { delay(maxMs); stop(context) }
         return true
     }
 
@@ -249,11 +255,16 @@ internal class TalkViewModel(
             // Ogg Opus from the phone relay, WAV on the direct routes; MediaPlayer plays either.
             val file = File(context.cacheDir, if (resp.header("Content-Type").orEmpty().startsWith("audio/ogg")) "reply.ogg" else "reply.wav")
             withContext(Dispatchers.IO) { file.writeBytes(resp.body) }
-            val r = Reply(answer, heard.trim(), out.route, message = req.path.startsWith("/message/"))
+            val r = Reply(answer, heard.trim(), out.route, message = req.path.startsWith("/message/"),
+                confirm = resp.header("X-Confirm") == "1")
             lastReply = r
             lastFile = file
             Log.i(TAG, "reply · ${out.route}")
             speak(file, r)
+            // A hand-off summary: listen for the yes/no straight away (not if playback was cut short by a newer state).
+            if (r.confirm && (ui as? TalkUi.Answer)?.reply === r && recorder == null &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) record(context, CONFIRM_MS)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             val text = (e as? HttpError)?.text.orEmpty()
